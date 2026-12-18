@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import type { SessionSummary } from '@fish/protocol';
 import type { NodeStateSnapshot } from '@fishtank/node-client';
 import type { GridDensity } from '../../preload/types.js';
+import type { AgentPointerStateEntry } from '../agent-pointer-state.js';
 import { makeTileKey, type FrameBus } from '../frame-bus.js';
 import { SessionTile } from './SessionTile.js';
 
@@ -22,6 +23,8 @@ export interface SessionGridProps {
   statusFilter: SessionStatusFilter;
   searchQuery: string;
   pinnedKeys: ReadonlySet<string>;
+  agentPointers?: Readonly<Record<string, AgentPointerStateEntry>>;
+  showAgentCursor?: boolean;
   frameBus: FrameBus;
   onChangeDensity: (density: GridDensity) => void;
   onChangeStatusFilter: (filter: SessionStatusFilter) => void;
@@ -63,6 +66,8 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
   statusFilter,
   searchQuery,
   pinnedKeys,
+  agentPointers,
+  showAgentCursor = true,
   frameBus,
   onChangeDensity,
   onChangeStatusFilter,
@@ -289,6 +294,8 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
                 session={tile.session}
                 privacyMasked={tile.privacyMasked}
                 pinned={pinnedKeys.has(tile.tileKey)}
+                agentPointer={agentPointers?.[tile.tileKey] ?? null}
+                showAgentCursor={showAgentCursor}
                 frameBus={frameBus}
                 onTogglePin={onTogglePin}
                 onWatch={onWatch}

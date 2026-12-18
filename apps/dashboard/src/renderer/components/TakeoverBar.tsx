@@ -43,6 +43,7 @@ export interface TakeoverBarProps {
   pendingTlsCount: number;
   activityOpen: boolean;
   isFullscreen: boolean;
+  showAgentCursor?: boolean;
   backgroundNeedsHuman: readonly BackgroundNeedsHumanItem[];
   urlInputRef?: React.RefObject<HTMLInputElement | null>;
   pendingNewTabFocusRef?: React.MutableRefObject<boolean>;
@@ -57,6 +58,7 @@ export interface TakeoverBarProps {
   onSwitchToNeedsHuman: (nodeId: string, sessionId: string) => void;
   onOpenTlsPins: () => void;
   onToggleActivity: () => void;
+  onToggleAgentCursor?: () => void;
   onPauseAndRelease: (humanNote?: string) => void;
   onHandback: (humanNote?: string) => void;
 }
@@ -70,6 +72,7 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
   pendingTlsCount,
   activityOpen,
   isFullscreen,
+  showAgentCursor = true,
   backgroundNeedsHuman,
   urlInputRef: externalUrlInputRef,
   pendingNewTabFocusRef,
@@ -84,6 +87,7 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
   onSwitchToNeedsHuman,
   onOpenTlsPins,
   onToggleActivity,
+  onToggleAgentCursor,
   onPauseAndRelease,
   onHandback,
 }) => {
@@ -392,6 +396,23 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
             onClick={onOpenTlsPins}
           >
             TLS ({pendingTlsCount})
+          </button>
+        )}
+
+        {isWatchMode && onToggleAgentCursor && (
+          <button
+            type="button"
+            className={`ft-btn ${showAgentCursor ? 'ft-btn-active' : ''}`}
+            aria-pressed={showAgentCursor}
+            data-testid="toggle-agent-cursor-btn"
+            title={
+              showAgentCursor
+                ? 'Hide live agent cursor overlay'
+                : 'Show live agent cursor overlay'
+            }
+            onClick={onToggleAgentCursor}
+          >
+            Cursor
           </button>
         )}
 

@@ -3,11 +3,14 @@ import type {
   RemoteKeyEvent,
   RemoteMouseButton,
   RemoteMouseEvent,
+  SessionSummary,
   TakeoverFileChooserOpenedPayload,
   TakeoverSelectOpenedPayload,
   Viewport,
 } from '@fish/protocol';
 import { makeTileKey, type FrameBus } from '../frame-bus.js';
+import type { AgentPointerStateEntry } from '../agent-pointer-state.js';
+import { AgentCursorOverlay } from './AgentCursorOverlay.js';
 
 export interface LetterboxMetrics {
   readonly offsetX: number;
@@ -27,6 +30,10 @@ export interface TakeoverCanvasProps {
   supportsTabs?: boolean;
   selectOpened: TakeoverSelectOpenedPayload | null;
   fileChooserOpened: TakeoverFileChooserOpenedPayload | null;
+  agentPointer?: AgentPointerStateEntry | null;
+  activeTabId?: string;
+  sessionState?: SessionSummary['state'];
+  showAgentCursor?: boolean;
   frameBus: FrameBus;
   onMouseInput: (event: Omit<RemoteMouseEvent, 'kind'>) => void;
   onKeyInput: (event: Omit<RemoteKeyEvent, 'kind'>) => void;
@@ -192,6 +199,10 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   supportsTabs = false,
   selectOpened,
   fileChooserOpened,
+  agentPointer = null,
+  activeTabId,
+  sessionState,
+  showAgentCursor = true,
   frameBus,
   onMouseInput,
   onKeyInput,
@@ -702,6 +713,26 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
         onMouseUp={handleMouseUp}
         onMouseMove={handleMouseMove}
         onWheel={handleWheel}
+      />
+
+      <AgentCursorOverlay
+        key={`${nodeId}:${sessionId}:${activeTabId ?? ''}`}
+        entry={agentPointer}
+        variant="watch"
+        containerWidth={containerSize.width}
+        containerHeight={containerSize.height}
+        contentWidth={hasFrame ? frameViewport.width : undefined}
+        contentHeight={hasFrame ? frameViewport.height : undefined}
+        activeTabId={activeTabId}
+        hidden={
+          !isWatchMode ||
+          !showAgentCursor ||
+          sessionState === 'paused' ||
+          sessionState === 'closed'
+        }
+        privacyMasked={privacyMasked || sessionState === 'keeper_fill'}
+        humanControl={!isWatchMode || sessionState === 'human_control'}
+        testIdPrefix="watch-agent-cursor"
       />
 
       {!hasFrame && !privacyMasked && (

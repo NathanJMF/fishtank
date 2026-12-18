@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type {
+  AgentPointerPayload,
   LanTlsPin,
   NodeMetricsPayload,
   OpenActivityEvent,
@@ -97,6 +98,27 @@ export function parseNodeSessionKey(key: string): { nodeId: string; sessionId: s
   };
 }
 
+export type AgentPointerClearReason =
+  | 'session_closed'
+  | 'node_disconnected'
+  | 'node_removed'
+  | 'privacy_mask'
+  | 'human_control'
+  | 'takeover_acquiring'
+  | 'session_paused'
+  | 'tab_changed';
+
+export interface HubAgentPointerEvent {
+  readonly nodeId: string;
+  readonly pointer: AgentPointerPayload;
+}
+
+export interface HubAgentPointerClearedEvent {
+  readonly nodeId: string;
+  readonly sessionId?: string;
+  readonly reason: AgentPointerClearReason;
+}
+
 export interface MultiNodeHubEventMap {
   stateChange: [snapshot: GlobalViewSnapshot];
   frame: [frame: FishClientFrameEvent];
@@ -105,6 +127,8 @@ export interface MultiNodeHubEventMap {
   takeoverState: [payload: { readonly nodeId: string; readonly state: TakeoverStatePayload }];
   takeoverRevoked: [payload: { readonly nodeId: string; readonly revoked: TakeoverRevokedPayload }];
   takeoverCursor: [payload: { readonly nodeId: string; readonly cursor: TakeoverCursorPayload }];
+  agentPointer: [payload: HubAgentPointerEvent];
+  agentPointerCleared: [payload: HubAgentPointerClearedEvent];
   selectOpened: [payload: { readonly nodeId: string; readonly select: TakeoverSelectOpenedPayload }];
   fileChooserOpened: [
     payload: { readonly nodeId: string; readonly fileChooser: TakeoverFileChooserOpenedPayload },
@@ -151,6 +175,8 @@ interface InternalNodeRecord {
   tlsPins: Map<string, LanTlsPin>;
   lastMetrics: NodeMetricsPayload | null;
   privacyMaskedSessions: Map<string, { active: boolean; reason?: string }>;
+  takeoverStates: Map<string, TakeoverStatePayload['status']>;
+  acquireSeqBySession: Map<string, number>;
   pendingApproval?: PendingApprovalNodeMeta;
   client: FishClient | null;
   cleanupListeners: Array<() => void>;
@@ -212,6 +238,7 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
   private readonly seenActivityKeys = new Set<string>();
   private readonly activityRing: HubActivityEvent[] = [];
   private readonly lastSentSubscriptions = new Map<string, Record<string, StreamTier>>();
+  private acquireSeqCounter = 0;
 
   private activeTakeover: HubActiveTakeover | null = null;
   private currentViewState: SubscriptionViewState = {
@@ -251,6 +278,8 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
       tlsPins: new Map(),
       lastMetrics: null,
       privacyMaskedSessions: new Map(),
+      takeoverStates: new Map(),
+      acquireSeqBySession: new Map(),
       client,
       cleanupListeners: [],
     };
@@ -292,6 +321,8 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
       tlsPins: new Map(),
       lastMetrics: null,
       privacyMaskedSessions: new Map(),
+      takeoverStates: new Map(),
+      acquireSeqBySession: new Map(),
       pendingApproval: {
         certSha256: input.certSha256,
         announcedHost: input.announcedHost,
@@ -326,6 +357,8 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
     if (this.activeTakeover?.nodeId === nodeId) {
       this.activeTakeover = null;
     }
+
+    this.emit('agentPointerCleared', { nodeId, reason: 'node_removed' });
 
     if (emitChange) {
       this.emitStateChange();
@@ -387,11 +420,34 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
     sessionId: string,
     opts?: { takeoverId?: string; force?: boolean },
   ): Promise<HubActiveTakeover> {
-    const client = this.getClient(nodeId);
-    if (!client) {
+    const record = this.nodes.get(nodeId);
+    const client = record?.client;
+    if (!record || !client) {
       throw new Error(`Node "${nodeId}" is not registered or not connected`);
     }
-    const lease = await client.acquireTakeover(sessionId, opts?.takeoverId, opts?.force);
+    const acquireSeq = ++this.acquireSeqCounter;
+    record.acquireSeqBySession.set(sessionId, acquireSeq);
+    record.takeoverStates.set(sessionId, 'acquiring');
+    this.emit('agentPointerCleared', {
+      nodeId,
+      sessionId,
+      reason: 'takeover_acquiring',
+    });
+    let lease: ActiveTakeoverLease;
+    try {
+      lease = await client.acquireTakeover(sessionId, opts?.takeoverId, opts?.force);
+    } catch (err) {
+      if (
+        record.acquireSeqBySession.get(sessionId) === acquireSeq &&
+        record.takeoverStates.get(sessionId) === 'acquiring'
+      ) {
+        record.takeoverStates.delete(sessionId);
+      }
+      throw err;
+    }
+    if (record.acquireSeqBySession.get(sessionId) === acquireSeq) {
+      record.takeoverStates.set(lease.sessionId, 'active');
+    }
     const active: HubActiveTakeover = {
       nodeId,
       sessionId: lease.sessionId,
@@ -420,6 +476,10 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
     }
     const client = this.getClient(current.nodeId);
     if (!client) {
+      const record = this.nodes.get(current.nodeId);
+      if (record && record.takeoverStates.get(current.sessionId) === 'active') {
+        record.takeoverStates.delete(current.sessionId);
+      }
       this.activeTakeover = null;
       this.emitStateChange();
       return;
@@ -431,6 +491,10 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
         this.activeTakeover?.nodeId === current.nodeId &&
         this.activeTakeover.leaseId === current.leaseId
       ) {
+        const record = this.nodes.get(current.nodeId);
+        if (record && record.takeoverStates.get(current.sessionId) === 'active') {
+          record.takeoverStates.delete(current.sessionId);
+        }
         this.activeTakeover = null;
         this.emitStateChange();
       }
@@ -699,6 +763,12 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
       record.status = mapClientStateToHubStatus(clientState, hadOnlineOnce);
       if (clientState !== 'online') {
         this.lastSentSubscriptions.delete(record.nodeId);
+        record.takeoverStates.clear();
+        record.acquireSeqBySession.clear();
+        this.emit('agentPointerCleared', {
+          nodeId: record.nodeId,
+          reason: 'node_disconnected',
+        });
       }
       this.emitStateChange();
     });
@@ -714,11 +784,22 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
       for (const session of welcome.sessions) {
         record.sessions.set(session.sessionId, session);
         const prev = prevSessions.get(session.sessionId);
+        this.clearPointerIfSessionIneligible(record.nodeId, session, prev);
         if (
           session.state === 'needs_human' &&
           (!prev || prev.state !== 'needs_human' || prev.needsHumanReason !== session.needsHumanReason)
         ) {
           this.emit('needsHuman', { nodeId: record.nodeId, session });
+        }
+      }
+      for (const prevSid of prevSessions.keys()) {
+        if (!record.sessions.has(prevSid)) {
+          record.takeoverStates.delete(prevSid);
+          this.emit('agentPointerCleared', {
+            nodeId: record.nodeId,
+            sessionId: prevSid,
+            reason: 'session_closed',
+          });
         }
       }
 
@@ -752,11 +833,22 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
       for (const session of msg.sessions) {
         record.sessions.set(session.sessionId, session);
         const prev = prevSessions.get(session.sessionId);
+        this.clearPointerIfSessionIneligible(record.nodeId, session, prev);
         if (
           session.state === 'needs_human' &&
           (!prev || prev.state !== 'needs_human' || prev.needsHumanReason !== session.needsHumanReason)
         ) {
           this.emit('needsHuman', { nodeId: record.nodeId, session });
+        }
+      }
+      for (const prevSid of prevSessions.keys()) {
+        if (!record.sessions.has(prevSid)) {
+          record.takeoverStates.delete(prevSid);
+          this.emit('agentPointerCleared', {
+            nodeId: record.nodeId,
+            sessionId: prevSid,
+            reason: 'session_closed',
+          });
         }
       }
       this.reconcileSubscriptions();
@@ -766,6 +858,7 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
     on('session.updated', (msg) => {
       const prev = record.sessions.get(msg.session.sessionId);
       record.sessions.set(msg.session.sessionId, msg.session);
+      this.clearPointerIfSessionIneligible(record.nodeId, msg.session, prev);
 
       if (
         msg.session.state === 'needs_human' &&
@@ -783,6 +876,8 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
     on('session.closed', (msg) => {
       record.sessions.delete(msg.sessionId);
       record.privacyMaskedSessions.delete(msg.sessionId);
+      record.takeoverStates.delete(msg.sessionId);
+      record.acquireSeqBySession.delete(msg.sessionId);
 
       for (const [approvalId, approval] of record.pendingTls.entries()) {
         if (approval.sessionId === msg.sessionId) {
@@ -797,6 +892,12 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
         this.activeTakeover = null;
       }
 
+      this.emit('agentPointerCleared', {
+        nodeId: record.nodeId,
+        sessionId: msg.sessionId,
+        reason: 'session_closed',
+      });
+
       this.reconcileSubscriptions();
       this.emitStateChange();
     });
@@ -806,6 +907,11 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
         record.privacyMaskedSessions.set(msg.sessionId, {
           active: true,
           reason: msg.reason,
+        });
+        this.emit('agentPointerCleared', {
+          nodeId: record.nodeId,
+          sessionId: msg.sessionId,
+          reason: 'privacy_mask',
         });
       } else {
         record.privacyMaskedSessions.delete(msg.sessionId);
@@ -878,6 +984,7 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
     });
 
     on('takeover.acquired', (lease: ActiveTakeoverLease) => {
+      record.takeoverStates.set(lease.sessionId, 'active');
       this.activeTakeover = {
         nodeId: record.nodeId,
         sessionId: lease.sessionId,
@@ -887,10 +994,16 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
         leaseExpiresAt: lease.leaseExpiresAt,
         viewport: lease.viewport,
       };
+      this.emit('agentPointerCleared', {
+        nodeId: record.nodeId,
+        sessionId: lease.sessionId,
+        reason: 'human_control',
+      });
       this.emitStateChange();
     });
 
     on('takeover.released', (msg) => {
+      record.takeoverStates.delete(msg.sessionId);
       if (
         this.activeTakeover?.nodeId === record.nodeId &&
         this.activeTakeover.sessionId === msg.sessionId &&
@@ -902,10 +1015,29 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
     });
 
     on('takeover.state', (state) => {
+      if (state.status === 'idle') {
+        record.takeoverStates.delete(state.sessionId);
+      } else {
+        record.takeoverStates.set(state.sessionId, state.status);
+        if (state.status === 'acquiring') {
+          this.emit('agentPointerCleared', {
+            nodeId: record.nodeId,
+            sessionId: state.sessionId,
+            reason: 'takeover_acquiring',
+          });
+        } else if (state.status === 'active') {
+          this.emit('agentPointerCleared', {
+            nodeId: record.nodeId,
+            sessionId: state.sessionId,
+            reason: 'human_control',
+          });
+        }
+      }
       this.emit('takeoverState', { nodeId: record.nodeId, state });
     });
 
     on('takeover.revoked', (revoked) => {
+      record.takeoverStates.delete(revoked.sessionId);
       if (
         this.activeTakeover?.nodeId === record.nodeId &&
         this.activeTakeover.sessionId === revoked.sessionId &&
@@ -919,6 +1051,13 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
 
     on('takeover.cursor', (cursor) => {
       this.emit('takeoverCursor', { nodeId: record.nodeId, cursor });
+    });
+
+    on('agent.pointer', (pointer) => {
+      if (this.shouldSuppressAgentPointer(record, pointer)) {
+        return;
+      }
+      this.emit('agentPointer', { nodeId: record.nodeId, pointer });
     });
 
     on('takeover.select_opened', (select) => {
@@ -958,6 +1097,94 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
 
     if (emitEvent) {
       this.emit('activity', hubEvent);
+    }
+  }
+
+  private shouldSuppressAgentPointer(
+    record: InternalNodeRecord,
+    pointer: AgentPointerPayload,
+  ): boolean {
+    if (record.status !== 'online') {
+      return true;
+    }
+    if (record.privacyMaskedSessions.get(pointer.sessionId)?.active === true) {
+      return true;
+    }
+    if (
+      this.activeTakeover?.nodeId === record.nodeId &&
+      this.activeTakeover.sessionId === pointer.sessionId
+    ) {
+      return true;
+    }
+    const takeoverStatus = record.takeoverStates.get(pointer.sessionId);
+    if (takeoverStatus === 'acquiring' || takeoverStatus === 'active') {
+      return true;
+    }
+    const session = record.sessions.get(pointer.sessionId);
+    if (session) {
+      if (
+        session.state === 'closed' ||
+        session.state === 'keeper_fill' ||
+        session.state === 'human_control' ||
+        session.state === 'paused'
+      ) {
+        return true;
+      }
+      if (session.activeTabId !== undefined && session.activeTabId !== pointer.tabId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private clearPointerIfSessionIneligible(
+    nodeId: string,
+    session: SessionSummary,
+    prev?: SessionSummary,
+  ): void {
+    if (session.state === 'closed') {
+      this.emit('agentPointerCleared', {
+        nodeId,
+        sessionId: session.sessionId,
+        reason: 'session_closed',
+      });
+      return;
+    }
+    if (session.state === 'keeper_fill') {
+      this.emit('agentPointerCleared', {
+        nodeId,
+        sessionId: session.sessionId,
+        reason: 'privacy_mask',
+      });
+      return;
+    }
+    if (session.state === 'human_control') {
+      this.emit('agentPointerCleared', {
+        nodeId,
+        sessionId: session.sessionId,
+        reason: 'human_control',
+      });
+      return;
+    }
+    if (session.state === 'paused') {
+      this.emit('agentPointerCleared', {
+        nodeId,
+        sessionId: session.sessionId,
+        reason: 'session_paused',
+      });
+      return;
+    }
+    if (
+      prev &&
+      prev.activeTabId !== undefined &&
+      session.activeTabId !== undefined &&
+      prev.activeTabId !== session.activeTabId
+    ) {
+      this.emit('agentPointerCleared', {
+        nodeId,
+        sessionId: session.sessionId,
+        reason: 'tab_changed',
+      });
     }
   }
 

@@ -501,4 +501,261 @@ describe('MultiNodeHub', () => {
           ?.sessions[0]?.tabs?.length ?? 0) === 2,
     );
   });
+
+  it('forwards agent.pointer events and clears/suppresses on privacy.mask, acquiring/human_control, pause, tab change, session close, and disconnect', async () => {
+    const provider = new NodeCredentialProvider({ safeStorage: mockSafeStorage });
+    const cert = generateEcdsaCert({
+      subject: { cn: 'node-pointer-hub' },
+      ipv4Addresses: ['127.0.0.1'],
+    });
+    const tab1 = makeTabSummary({ tabId: 'tab_01', index: 0, active: true });
+    const tab2 = makeTabSummary({ tabId: 'tab_02', index: 1, active: false });
+    const session = makeSessionSummary({
+      sessionId: 'sess_live',
+      state: 'working',
+      activeTabId: 'tab_01',
+      tabs: [tab1, tab2],
+    });
+
+    const server = new MockFishServer({
+      nodeId: 'node-ptr',
+      serverCert: cert,
+      expectedBearerToken: OWNER_TOKEN,
+      initialSessions: [session],
+    });
+    servers.push(server);
+    await server.start();
+
+    const enc = provider.encryptBearerToken(OWNER_TOKEN);
+    const creds = provider.resolveCredentials(
+      'node-ptr',
+      { mode: 'safeStorage', encryptedTokenBase64: enc },
+      { layer: 'layer1_static' },
+    );
+    const client = new FishClient({
+      nodeId: 'node-ptr',
+      url: server.url,
+      layer: 'layer1_static',
+      tls: { mode: 'pinned_sha256', leafSha256: cert.sha256 },
+      credentials: creds,
+      autoReconnect: false,
+    });
+
+    const hub = new MultiNodeHub();
+    hubs.push(hub);
+
+    const forwarded: Array<{ nodeId: string; sessionId: string; tabId: string; action: string }> = [];
+    const cleared: Array<{ nodeId: string; sessionId?: string; reason: string }> = [];
+    hub.on('agentPointer', ({ nodeId, pointer }) => {
+      forwarded.push({
+        nodeId,
+        sessionId: pointer.sessionId,
+        tabId: pointer.tabId,
+        action: pointer.action,
+      });
+    });
+    hub.on('agentPointerCleared', (evt) => {
+      cleared.push({ nodeId: evt.nodeId, sessionId: evt.sessionId, reason: evt.reason });
+    });
+
+    hub.addNode({ name: 'Node Pointer', client });
+    await client.connect();
+
+    // 1. Valid pointer on active tab forwards cleanly.
+    server.broadcastJson({
+      type: 'agent.pointer',
+      sessionId: 'sess_live',
+      tabId: 'tab_01',
+      x: 400,
+      y: 250,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      action: 'click',
+      ts: 1734540001000,
+    });
+    await waitForCondition(() => forwarded.length === 1);
+    expect(forwarded[0]).toEqual({
+      nodeId: 'node-ptr',
+      sessionId: 'sess_live',
+      tabId: 'tab_01',
+      action: 'click',
+    });
+
+    // 2. Pointer on non-active tab is suppressed.
+    server.broadcastJson({
+      type: 'agent.pointer',
+      sessionId: 'sess_live',
+      tabId: 'tab_02',
+      x: 100,
+      y: 100,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      action: 'hover',
+      ts: 1734540001100,
+    });
+
+    // 3. Active tab change emits tab_changed clear.
+    server.broadcastJson({
+      type: 'session.updated',
+      session: {
+        ...session,
+        activeTabId: 'tab_02',
+        tabs: [
+          { ...tab1, active: false },
+          { ...tab2, active: true },
+        ],
+      },
+    });
+    await waitForCondition(() => cleared.some((c) => c.reason === 'tab_changed'));
+    expect(forwarded).toHaveLength(1);
+
+    // 4. privacy.mask active clears and suppresses pointer until unmasked.
+    server.broadcastJson({
+      type: 'privacy.mask',
+      sessionId: 'sess_live',
+      active: true,
+      reason: 'keeper_fill',
+    });
+    await waitForCondition(() => cleared.some((c) => c.reason === 'privacy_mask'));
+
+    server.broadcastJson({
+      type: 'agent.pointer',
+      sessionId: 'sess_live',
+      tabId: 'tab_02',
+      x: 500,
+      y: 300,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      action: 'fill_secret',
+      ts: 1734540001200,
+    });
+
+    server.broadcastJson({
+      type: 'privacy.mask',
+      sessionId: 'sess_live',
+      active: false,
+    });
+    await waitForCondition(
+      () => !hub.getSnapshot().nodes[0]?.privacyMaskedSessions['sess_live']?.active,
+    );
+    expect(forwarded).toHaveLength(1);
+
+    // 5. takeover.state acquiring clears and suppresses pointer; returning to idle allows forwarding again.
+    server.broadcastJson({
+      type: 'takeover.state',
+      sessionId: 'sess_live',
+      status: 'acquiring',
+      controlEpoch: 2,
+    });
+    await waitForCondition(() => cleared.some((c) => c.reason === 'takeover_acquiring'));
+
+    server.broadcastJson({
+      type: 'agent.pointer',
+      sessionId: 'sess_live',
+      tabId: 'tab_02',
+      x: 520,
+      y: 310,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      action: 'move',
+      ts: 1734540001300,
+    });
+    server.broadcastJson({
+      type: 'takeover.state',
+      sessionId: 'sess_live',
+      status: 'idle',
+      controlEpoch: 3,
+    });
+
+    // 6. Pause clears and suppresses; resuming back to working allows forwarding again.
+    server.broadcastJson({
+      type: 'session.updated',
+      session: { ...session, activeTabId: 'tab_02', state: 'paused' },
+    });
+    await waitForCondition(() => cleared.some((c) => c.reason === 'session_paused'));
+    expect(forwarded).toHaveLength(1);
+
+    server.broadcastJson({
+      type: 'session.updated',
+      session: { ...session, activeTabId: 'tab_02', state: 'working' },
+    });
+    await waitForCondition(
+      () => hub.getSnapshot().nodes[0]?.sessions[0]?.state === 'working',
+    );
+
+    server.broadcastJson({
+      type: 'agent.pointer',
+      sessionId: 'sess_live',
+      tabId: 'tab_02',
+      x: 640,
+      y: 360,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      action: 'fill',
+      ts: 1734540001400,
+    });
+    await waitForCondition(() => forwarded.length === 2);
+    expect(forwarded[1]).toEqual({
+      nodeId: 'node-ptr',
+      sessionId: 'sess_live',
+      tabId: 'tab_02',
+      action: 'fill',
+    });
+
+    // 7. Acquire takeover clears pointer (human_control), suppresses while held,
+    //    and cleans up takeoverStates even when releaseTakeover rejects so pointers resume cleanly.
+    await hub.acquireTakeover('node-ptr', 'sess_live');
+    expect(cleared.some((c) => c.reason === 'human_control')).toBe(true);
+
+    // Broadcast pointer while takeover is held -> must be suppressed.
+    server.broadcastJson({
+      type: 'agent.pointer',
+      sessionId: 'sess_live',
+      tabId: 'tab_02',
+      x: 111,
+      y: 222,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      action: 'click',
+      ts: 1734540001450,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(forwarded).toHaveLength(2);
+
+    // Simulate releaseTakeover rejection (no takeover.released push arrives) -> takeoverStates still clears!
+    const origRelease = client.releaseTakeover.bind(client);
+    client.releaseTakeover = async () => {
+      throw new Error('simulated release timeout');
+    };
+    await expect(hub.releaseActiveTakeover()).rejects.toThrow('simulated release timeout');
+    client.releaseTakeover = origRelease;
+
+    // Pointers must resume forwarding immediately after failed release cleanup.
+    server.broadcastJson({
+      type: 'agent.pointer',
+      sessionId: 'sess_live',
+      tabId: 'tab_02',
+      x: 333,
+      y: 444,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      action: 'hover',
+      ts: 1734540001500,
+    });
+    await waitForCondition(() => forwarded.length === 3);
+    expect(forwarded[2]).toEqual({
+      nodeId: 'node-ptr',
+      sessionId: 'sess_live',
+      tabId: 'tab_02',
+      action: 'hover',
+    });
+
+    // 8. Session close clears pointer.
+    server.broadcastJson({ type: 'session.closed', sessionId: 'sess_live' });
+    await waitForCondition(() => cleared.some((c) => c.reason === 'session_closed'));
+
+    // 9. Node disconnect clears all pointers for that node.
+    server.dropAllWsConnections();
+    await waitForCondition(() => cleared.some((c) => c.reason === 'node_disconnected'));
+  });
 });

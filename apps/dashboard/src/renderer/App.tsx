@@ -25,6 +25,14 @@ import {
   type MultiHostLanTlsPin,
   type MultiHostPendingTlsApproval,
 } from './components/TlsPinDialog.js';
+import {
+  AGENT_POINTER_EXPIRE_MS,
+  clearAgentPointersForEvent,
+  isSessionEligibleForAgentPointer,
+  pruneAgentPointersForSnapshot,
+  upsertAgentPointerEntry,
+  type AgentPointerStateEntry,
+} from './agent-pointer-state.js';
 import { makeTileKey, sharedFrameBus, type FrameBus } from './frame-bus.js';
 
 const EMPTY_SNAPSHOT: GlobalViewSnapshot = {
@@ -77,6 +85,12 @@ export const App: React.FC<AppProps> = ({
   const [activeSelect, setActiveSelect] = useState<TakeoverSelectOpenedPayload | null>(null);
   const [activeFileChooser, setActiveFileChooser] =
     useState<TakeoverFileChooserOpenedPayload | null>(null);
+  const [agentPointers, setAgentPointers] = useState<Record<string, AgentPointerStateEntry>>({});
+  const [showAgentCursor, setShowAgentCursor] = useState(true);
+  const [acquiringTakeoverKey, setAcquiringTakeoverKey] = useState<string | null>(null);
+  const acquiringTakeoverKeyRef = useRef<string | null>(null);
+  const snapshotRef = useRef<GlobalViewSnapshot>(EMPTY_SNAPSHOT);
+  const pointerEventSeqRef = useRef(0);
 
   // Dialog / Auth 401 interactive modal drafts
   const [dialogPromptDraft, setDialogPromptDraft] = useState('');
@@ -92,7 +106,10 @@ export const App: React.FC<AppProps> = ({
     let alive = true;
     void Promise.allSettled([
       bridge.getSnapshot().then((snap) => {
-        if (alive) setSnapshot(snap);
+        if (alive) {
+          snapshotRef.current = snap;
+          setSnapshot(snap);
+        }
       }),
       bridge.getPreferences().then((prefs) => {
         if (alive) {
@@ -111,10 +128,34 @@ export const App: React.FC<AppProps> = ({
 
     const unsubs = [
       bridge.onStateChange((nextSnapshot) => {
+        snapshotRef.current = nextSnapshot;
         setSnapshot(nextSnapshot);
       }),
       bridge.onTakeoverCursor((evt) => {
         setTakeoverCursor(evt.cursor.cursor);
+      }),
+      bridge.onAgentPointer?.((evt) => {
+        if (
+          !isSessionEligibleForAgentPointer(
+            snapshotRef.current,
+            evt.nodeId,
+            evt.pointer,
+            acquiringTakeoverKeyRef.current,
+            snapshotRef.current !== EMPTY_SNAPSHOT,
+          )
+        ) {
+          return;
+        }
+        const key = makeTileKey(evt.nodeId, evt.pointer.sessionId);
+        const nextEventId = ++pointerEventSeqRef.current;
+        const now = Date.now();
+        setAgentPointers((prev) => ({
+          ...prev,
+          [key]: upsertAgentPointerEntry(prev[key], evt.nodeId, evt.pointer, nextEventId, now),
+        }));
+      }),
+      bridge.onAgentPointerCleared?.((evt) => {
+        setAgentPointers((prev) => clearAgentPointersForEvent(prev, evt.nodeId, evt.sessionId));
       }),
       bridge.onSelectOpened((evt) => {
         setActiveSelect(evt.select);
@@ -246,6 +287,57 @@ export const App: React.FC<AppProps> = ({
 
     knownTileKeysRef.current = currentKeys;
   }, [snapshot.nodes, frameBus]);
+
+  // Keep snapshotRef synced and prune any stored agent pointers whose session/node/tab became ineligible.
+  useEffect(() => {
+    snapshotRef.current = snapshot;
+    setAgentPointers((prev) =>
+      pruneAgentPointersForSnapshot(
+        prev,
+        snapshot,
+        acquiringTakeoverKey,
+        snapshot !== EMPTY_SNAPSHOT,
+      ),
+    );
+  }, [snapshot, acquiringTakeoverKey]);
+
+  // Idle TTL eviction: schedule a single timer for the earliest expiring cursor entry (zero idle polling).
+  useEffect(() => {
+    const entries = Object.values(agentPointers);
+    if (entries.length === 0) {
+      return;
+    }
+
+    let earliestExpiry = Infinity;
+    for (const entry of entries) {
+      const expiry = entry.receivedAt + AGENT_POINTER_EXPIRE_MS;
+      if (expiry < earliestExpiry) {
+        earliestExpiry = expiry;
+      }
+    }
+
+    const delayMs = Math.max(0, earliestExpiry - Date.now());
+    const timer = setTimeout(() => {
+      // Clamp to earliestExpiry so 1ms-early monotonic timer wakes always evict the due entry.
+      const now = Math.max(Date.now(), earliestExpiry);
+      setAgentPointers((prev) => {
+        let changed = false;
+        const next: Record<string, AgentPointerStateEntry> = {};
+        for (const [key, entry] of Object.entries(prev)) {
+          if (now - entry.receivedAt < AGENT_POINTER_EXPIRE_MS) {
+            next[key] = entry;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, delayMs);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [agentPointers]);
 
   // Declarative subscription push to Main -> MultiNodeHub
   useEffect(() => {
@@ -484,13 +576,24 @@ export const App: React.FC<AppProps> = ({
     async (nodeId: string, sessionId: string) => {
       if (!bridge) return;
       const seq = ++focusIntentSeqRef.current;
-      await bridge.acquireTakeover(nodeId, sessionId);
-      if (focusIntentSeqRef.current !== seq) {
-        // User navigated back to Grid or switched sessions while takeover acquisition was in flight.
-        await bridge.releaseTakeover().catch(() => undefined);
-        return;
+      const acquiringKey = makeTileKey(nodeId, sessionId);
+      acquiringTakeoverKeyRef.current = acquiringKey;
+      setAcquiringTakeoverKey(acquiringKey);
+      setAgentPointers((prev) => clearAgentPointersForEvent(prev, nodeId, sessionId));
+      try {
+        await bridge.acquireTakeover(nodeId, sessionId);
+        if (focusIntentSeqRef.current !== seq) {
+          // User navigated back to Grid or switched sessions while takeover acquisition was in flight.
+          await bridge.releaseTakeover().catch(() => undefined);
+          return;
+        }
+        setWatchedSession({ nodeId, sessionId });
+      } finally {
+        if (acquiringTakeoverKeyRef.current === acquiringKey) {
+          acquiringTakeoverKeyRef.current = null;
+          setAcquiringTakeoverKey(null);
+        }
       }
-      setWatchedSession({ nodeId, sessionId });
     },
     [bridge],
   );
@@ -827,6 +930,7 @@ export const App: React.FC<AppProps> = ({
           pendingTlsCount={allPendingTls.length}
           activityOpen={drawerOpen}
           isFullscreen={isFullscreen}
+          showAgentCursor={showAgentCursor}
           backgroundNeedsHuman={backgroundNeedsHuman}
           urlInputRef={urlInputRef}
           pendingNewTabFocusRef={pendingNewTabFocusRef}
@@ -873,6 +977,7 @@ export const App: React.FC<AppProps> = ({
           }}
           onOpenTlsPins={() => setTlsModalOpen(true)}
           onToggleActivity={() => setDrawerOpen((prev) => !prev)}
+          onToggleAgentCursor={() => setShowAgentCursor((prev) => !prev)}
           onPauseAndRelease={(humanNote) =>
             void handleReleaseTakeover({ humanNote, pause: true }).catch(() => undefined)
           }
@@ -1047,6 +1152,10 @@ export const App: React.FC<AppProps> = ({
                 supportsTabs={supportsTabs}
                 selectOpened={focusedMode === 'takeover' ? activeSelect : null}
                 fileChooserOpened={focusedMode === 'takeover' ? activeFileChooser : null}
+                agentPointer={focusedKey ? (agentPointers[focusedKey] ?? null) : null}
+                activeTabId={focusedSession.activeTabId}
+                sessionState={focusedSession.state}
+                showAgentCursor={showAgentCursor}
                 frameBus={frameBus}
                 onMouseInput={(event) => {
                   if (!activeTakeover) return;
@@ -1089,6 +1198,7 @@ export const App: React.FC<AppProps> = ({
               statusFilter={statusFilter}
               searchQuery={searchQuery}
               pinnedKeys={pinnedKeys}
+              agentPointers={agentPointers}
               frameBus={frameBus}
               onChangeDensity={handleChangeDensity}
               onChangeStatusFilter={setStatusFilter}

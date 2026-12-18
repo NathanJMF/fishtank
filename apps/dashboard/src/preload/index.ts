@@ -17,6 +17,8 @@ import {
   FRAME_PORT_IPC_CHANNEL,
   FRAME_PORT_WINDOW_MARKER,
   type AddNodeInput,
+  type AgentPointerClearedEvent,
+  type AgentPointerEvent,
   type ApproveDiscoveredNodeInput,
   type DashboardConfigSummary,
   type DashboardFocusSessionEvent,
@@ -71,6 +73,8 @@ const INVOKE_CHANNELS = {
 const EVENT_CHANNELS = {
   STATE_CHANGE: 'dashboard:state-change',
   TAKEOVER_CURSOR: 'dashboard:takeover-cursor',
+  AGENT_POINTER: 'dashboard:agent-pointer',
+  AGENT_POINTER_CLEARED: 'dashboard:agent-pointer-cleared',
   SELECT_OPENED: 'dashboard:select-opened',
   FILE_CHOOSER_OPENED: 'dashboard:file-chooser-opened',
   TAKEOVER_REVOKED: 'dashboard:takeover-revoked',
@@ -416,6 +420,14 @@ const dashboardBridge: FishtankDashboardBridgeApi = {
 
   onTakeoverCursor(callback: (event: TakeoverCursorEvent) => void): Unsubscribe {
     return subscribe<TakeoverCursorEvent>(EVENT_CHANNELS.TAKEOVER_CURSOR, callback);
+  },
+
+  onAgentPointer(callback: (event: AgentPointerEvent) => void): Unsubscribe {
+    return subscribe<AgentPointerEvent>(EVENT_CHANNELS.AGENT_POINTER, callback);
+  },
+
+  onAgentPointerCleared(callback: (event: AgentPointerClearedEvent) => void): Unsubscribe {
+    return subscribe<AgentPointerClearedEvent>(EVENT_CHANNELS.AGENT_POINTER_CLEARED, callback);
   },
 
   onSelectOpened(callback: (event: TakeoverSelectOpenedEvent) => void): Unsubscribe {

@@ -21,8 +21,8 @@ importers:
   apps/dashboard:
     dependencies:
       '@fish/protocol':
-        specifier: file:../../vendor/fish-protocol-0.3.0.tgz
-        version: file:vendor/fish-protocol-0.3.0.tgz
+        specifier: file:../../vendor/fish-protocol-0.3.1.tgz
+        version: file:vendor/fish-protocol-0.3.1.tgz
       '@fishtank/node-client':
         specifier: workspace:*
         version: link:../../packages/node-client
@@ -76,8 +76,8 @@ importers:
   packages/node-client:
     dependencies:
       '@fish/protocol':
-        specifier: file:../../vendor/fish-protocol-0.3.0.tgz
-        version: file:vendor/fish-protocol-0.3.0.tgz
+        specifier: file:../../vendor/fish-protocol-0.3.1.tgz
+        version: file:vendor/fish-protocol-0.3.1.tgz
       ws:
         specifier: ^8.18.2
         version: 8.23.3
@@ -561,9 +561,9 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@fish/protocol@file:vendor/fish-protocol-0.3.0.tgz':
-    resolution: {integrity: sha512-SoiDTnPHXZkgI3r0NVtSKyFmguxsyR1PskQjjjEdLN5XhsCqH5vbMEBYXS4fr6n6nAEhhPEv1sCuUix9U4EEAw==, tarball: file:vendor/fish-protocol-0.3.0.tgz}
-    version: 0.3.0
+  '@fish/protocol@file:vendor/fish-protocol-0.3.1.tgz':
+    resolution: {integrity: sha512-0EzDqN10Urbu2iC+cquHZU1oSTDBn+gOlKd1LqDqfcM8iMskylvm0+iD8Ngg74IO5zlxRrNtx/Ccya5N1CnyPg==, tarball: file:vendor/fish-protocol-0.3.1.tgz}
+    version: 0.3.1
 
   '@isaacs/fs-minipass@4.0.1':
     resolution: {integrity: sha512-wgm9Ehl2jpeqP3zw/7mo3kRHFp5MEDhqAdwy1fTGkHAwnkGOVsgpvQhL8B5n1qlb01jV3n/bI0ZfZp5lWA1k4w==}
@@ -2644,7 +2644,7 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
-  '@fish/protocol@file:vendor/fish-protocol-0.3.0.tgz':
+  '@fish/protocol@file:vendor/fish-protocol-0.3.1.tgz':
     dependencies:
       zod: 3.25.76
 

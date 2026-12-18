@@ -38,6 +38,7 @@ export interface MockFishServerOptions {
   readonly initialTlsPins?: LanTlsPin[];
   readonly initialActivity?: OpenActivityEvent[];
   readonly legacyV022?: boolean;
+  readonly legacyV030?: boolean;
 }
 
 export function makeTabSummary(
@@ -195,16 +196,19 @@ export class MockFishServer {
   }
 
   getNodeInfo(): OwnerNodeInfo {
-    const legacy = this.options.legacyV022 === true;
+    const legacyV022 = this.options.legacyV022 === true;
+    const legacyV030 = this.options.legacyV030 === true;
     return {
       nodeId: this.nodeId,
       nodeName: this.options.nodeName ?? `Mock Node ${this.nodeId}`,
-      fishVersion: legacy ? '0.2.2' : '0.3.0',
+      fishVersion: legacyV022 ? '0.2.2' : legacyV030 ? '0.3.0' : '0.3.1',
       protocolMajor: OWNER_PROTOCOL_MAJOR,
-      protocolMinor: legacy ? 0 : OWNER_PROTOCOL_MINOR,
-      capabilities: legacy
+      protocolMinor: legacyV022 ? 0 : legacyV030 ? 1 : OWNER_PROTOCOL_MINOR,
+      capabilities: legacyV022
         ? ['binary_frames_v1', 'select_popover_v1', 'adblock_v1']
-        : ['binary_frames_v1', 'select_popover_v1', 'adblock_v1', 'tabs.v1'],
+        : legacyV030
+          ? ['binary_frames_v1', 'select_popover_v1', 'adblock_v1', 'tabs.v1']
+          : ['binary_frames_v1', 'select_popover_v1', 'adblock_v1', 'tabs.v1', 'pointer.v1'],
       hostname: `${this.nodeId}.example.local`,
       platform: 'linux',
       arch: 'x64',
@@ -681,15 +685,18 @@ export class MockFishServer {
       this.wsClientMessages.push(parsed);
 
       if (parsed.type === 'hello') {
-        const legacy = this.options.legacyV022 === true;
+        const legacyV022 = this.options.legacyV022 === true;
+        const legacyV030 = this.options.legacyV030 === true;
         ws.send(
           JSON.stringify({
             type: 'welcome',
             protocolMajor: OWNER_PROTOCOL_MAJOR,
-            protocolMinor: legacy ? 0 : OWNER_PROTOCOL_MINOR,
-            capabilities: legacy
+            protocolMinor: legacyV022 ? 0 : legacyV030 ? 1 : OWNER_PROTOCOL_MINOR,
+            capabilities: legacyV022
               ? ['binary_frames_v1', 'select_popover_v1']
-              : ['binary_frames_v1', 'select_popover_v1', 'tabs.v1'],
+              : legacyV030
+                ? ['binary_frames_v1', 'select_popover_v1', 'tabs.v1']
+                : ['binary_frames_v1', 'select_popover_v1', 'tabs.v1', 'pointer.v1'],
             nodeInfo: this.getNodeInfo(),
             sessions: this.sessions,
             pendingTls: this.pendingTls,

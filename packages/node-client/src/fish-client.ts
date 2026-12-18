@@ -7,6 +7,7 @@ import tls from 'node:tls';
 import WebSocket, { type RawData } from 'ws';
 import { z } from 'zod';
 import {
+  AGENT_POINTER_CAPABILITY,
   AdblockPolicyUpdateSchema,
   AdblockStatsSchema,
   BinaryFrameError,
@@ -45,6 +46,7 @@ import {
   safeParseOwnerWsServerMessage,
   type AdblockPolicyUpdate,
   type AdblockStats,
+  type AgentPointerPayload,
   type ConsumerPairStatus,
   type LanTlsPin,
   type NodeMetricsPayload,
@@ -223,7 +225,12 @@ const DEFAULT_TAKEOVER_GRACE_WINDOW_MS = 45_000;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 15_000;
 const MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024;
-const CLIENT_CAPABILITIES = ['binary_frames_v1', 'select_popover_v1', 'tabs.v1'] as const;
+const CLIENT_CAPABILITIES = [
+  'binary_frames_v1',
+  'select_popover_v1',
+  'tabs.v1',
+  AGENT_POINTER_CAPABILITY,
+] as const;
 
 const TERMINAL_WS_CLOSE_CODES = new Set<number>([4001, 4002, 4003]);
 
@@ -531,6 +538,7 @@ export interface FishClientEventMap {
   'takeover.cursor': [msg: TakeoverCursorPayload];
   'takeover.select_opened': [msg: TakeoverSelectOpenedPayload];
   'takeover.file_chooser_opened': [msg: TakeoverFileChooserOpenedPayload];
+  'agent.pointer': [msg: AgentPointerPayload];
   'node.metrics': [msg: NodeMetricsPayload];
   pong: [msg: Extract<OwnerWsServerMessage, { type: 'pong' }>];
   error: [err: Error];
@@ -596,7 +604,7 @@ export class FishClient extends EventEmitter<FishClientEventMap> {
 
     this.clientId = options.clientId ?? `fishtank-${crypto.randomBytes(6).toString('hex')}`;
     this.clientName = options.clientName ?? 'Fishtank Global View';
-    this.clientVersion = options.clientVersion ?? '0.3.1';
+    this.clientVersion = options.clientVersion ?? '0.3.2';
     this.httpTimeoutMs = options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     this.welcomeTimeoutMs = options.welcomeTimeoutMs ?? DEFAULT_WELCOME_TIMEOUT_MS;
     this.takeoverAcquireTimeoutMs =
@@ -1672,6 +1680,30 @@ export class FishClient extends EventEmitter<FishClientEventMap> {
       case 'activity.event':
         this.emit('activity.event', msg);
         break;
+      case 'agent.pointer': {
+        const pointer: AgentPointerPayload = {
+          sessionId: msg.sessionId,
+          tabId: msg.tabId,
+          x: msg.x,
+          y: msg.y,
+          viewportWidth: msg.viewportWidth,
+          viewportHeight: msg.viewportHeight,
+          action: msg.action,
+          ...(msg.box
+            ? {
+                box: {
+                  x: msg.box.x,
+                  y: msg.box.y,
+                  width: msg.box.width,
+                  height: msg.box.height,
+                },
+              }
+            : {}),
+          ts: msg.ts,
+        };
+        this.emit('agent.pointer', pointer);
+        break;
+      }
       case 'node.metrics':
         this.emit('node.metrics', msg);
         break;

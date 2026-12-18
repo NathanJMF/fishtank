@@ -605,13 +605,14 @@ describe('FishClient (TLS 1.3 HTTPS + WSS)', () => {
 
     const welcome = await client.connect();
     expect(welcome.capabilities).toContain('tabs.v1');
-    expect(welcome.nodeInfo.fishVersion).toBe('0.3.0');
+    expect(welcome.capabilities).toContain('pointer.v1');
+    expect(welcome.nodeInfo.fishVersion).toBe('0.3.1');
     const helloMsg = server.wsClientMessages.find((m) => m.type === 'hello');
     expect(helloMsg).toMatchObject({
       type: 'hello',
-      clientVersion: '0.3.1',
-      protocolMinor: 1,
-      capabilities: expect.arrayContaining(['tabs.v1']),
+      clientVersion: '0.3.2',
+      protocolMinor: 2,
+      capabilities: expect.arrayContaining(['tabs.v1', 'pointer.v1']),
     });
 
     // 1. Owner HTTP multi-tab endpoints
@@ -714,5 +715,128 @@ describe('FishClient (TLS 1.3 HTTPS + WSS)', () => {
     const sessions = await client.listSessions();
     expect(sessions[0]!.sessionId).toBe('sess_legacy');
     expect(sessions[0]!.tabs).toBeUndefined();
+  });
+
+  it('forwards valid agent.pointer events (pointer.v1), strips extra fields, and drops malformed payloads without disconnecting', async () => {
+    const serverCert = generateEcdsaCert({
+      subject: { cn: 'node-pointer-01' },
+      ipv4Addresses: ['127.0.0.1'],
+    });
+    const server = new MockFishServer({
+      nodeId: 'node-pointer-01',
+      serverCert,
+      expectedBearerToken: OWNER_TOKEN,
+      initialSessions: [
+        makeSessionSummary({
+          sessionId: 'sess_ptr',
+          activeTabId: 'tab_01',
+          tabs: [makeTabSummary({ tabId: 'tab_01' })],
+        }),
+      ],
+    });
+    servers.push(server);
+    await server.start();
+
+    const warnings: string[] = [];
+    const provider = new NodeCredentialProvider({ safeStorage: mockSafeStorage });
+    const client = new FishClient({
+      nodeId: 'node-pointer-01',
+      url: server.url,
+      layer: 'layer1_static',
+      tls: { mode: 'pinned_sha256', leafSha256: serverCert.sha256 },
+      credentials: createBearerCredentials(provider, 'node-pointer-01'),
+      onProtocolWarning: (msg) => warnings.push(msg),
+    });
+    clients.push(client);
+
+    const received: Array<Record<string, unknown>> = [];
+    client.on('agent.pointer', (pointer) => {
+      received.push(pointer as unknown as Record<string, unknown>);
+    });
+
+    await client.connect();
+
+    server.broadcastJson({
+      type: 'agent.pointer',
+      sessionId: 'sess_ptr',
+      tabId: 'tab_01',
+      x: 320.5,
+      y: 180.25,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      action: 'click',
+      box: { x: 280, y: 160, width: 120, height: 40 },
+      ts: 1734540000000,
+      unexpectedSecretField: 'must-be-stripped',
+    });
+
+    // Malformed pointer (negative x) must be dropped without disconnecting.
+    server.broadcastJson({
+      type: 'agent.pointer',
+      sessionId: 'sess_ptr',
+      tabId: 'tab_01',
+      x: -5,
+      y: 100,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      action: 'click',
+      ts: 1734540000100,
+    });
+
+    await waitForCondition(() => received.length === 1 && warnings.length >= 1);
+
+    expect(received[0]).toEqual({
+      sessionId: 'sess_ptr',
+      tabId: 'tab_01',
+      x: 320.5,
+      y: 180.25,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      action: 'click',
+      box: { x: 280, y: 160, width: 120, height: 40 },
+      ts: 1734540000000,
+    });
+    expect('unexpectedSecretField' in received[0]!).toBe(false);
+    expect('type' in received[0]!).toBe(false);
+    expect(client.isConnected()).toBe(true);
+  });
+
+  it('maintains graceful backward compatibility with Fish v0.3.0 nodes without pointer.v1', async () => {
+    const serverCert = generateEcdsaCert({
+      subject: { cn: 'node-v030' },
+      ipv4Addresses: ['127.0.0.1'],
+    });
+    const server = new MockFishServer({
+      nodeId: 'node-v030',
+      serverCert,
+      expectedBearerToken: OWNER_TOKEN,
+      legacyV030: true,
+      initialSessions: [
+        makeSessionSummary({
+          sessionId: 'sess_v030',
+          activeTabId: 'tab_01',
+          tabs: [makeTabSummary({ tabId: 'tab_01' })],
+        }),
+      ],
+    });
+    servers.push(server);
+    await server.start();
+
+    const provider = new NodeCredentialProvider({ safeStorage: mockSafeStorage });
+    const client = new FishClient({
+      nodeId: 'node-v030',
+      url: server.url,
+      layer: 'layer1_static',
+      tls: { mode: 'pinned_sha256', leafSha256: serverCert.sha256 },
+      credentials: createBearerCredentials(provider, 'node-v030'),
+    });
+    clients.push(client);
+
+    const welcome = await client.connect();
+    expect(welcome.protocolMinor).toBe(1);
+    expect(welcome.nodeInfo.fishVersion).toBe('0.3.0');
+    expect(welcome.capabilities).toContain('tabs.v1');
+    expect(welcome.capabilities).not.toContain('pointer.v1');
+    expect(client.isConnected()).toBe(true);
   });
 });

@@ -161,7 +161,7 @@ function connectDiscoveredNode(node: DiscoveredNode): void {
       tls: node.tls,
       credentials,
       clientName: 'Fishtank Global View',
-      clientVersion: '0.3.1',
+      clientVersion: '0.3.2',
     },
   });
 }
@@ -218,6 +218,18 @@ function wireHubEvents(): void {
   hub.on('takeoverCursor', (event) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('dashboard:takeover-cursor', event);
+    }
+  });
+
+  hub.on('agentPointer', (event) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('dashboard:agent-pointer', event);
+    }
+  });
+
+  hub.on('agentPointerCleared', (event) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('dashboard:agent-pointer-cleared', event);
     }
   });
 

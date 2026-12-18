@@ -1,6 +1,7 @@
 import type {
   AdblockPolicyUpdate,
   AdblockStats,
+  AgentPointerPayload,
   ConsumerPairStatus,
   LanTlsPin,
   OwnerSessionCreateRequest,
@@ -15,7 +16,11 @@ import type {
   TakeoverSelectOpenedPayload,
   TlsPinDecision,
 } from '@fish/protocol';
-import type { GlobalViewSnapshot, HubActiveTakeover } from '@fishtank/node-client';
+import type {
+  AgentPointerClearReason,
+  GlobalViewSnapshot,
+  HubActiveTakeover,
+} from '@fishtank/node-client';
 
 export type GridDensity = '3x2' | '3x3';
 
@@ -111,6 +116,17 @@ export interface OutboundFrameAck {
 export interface TakeoverCursorEvent {
   readonly nodeId: string;
   readonly cursor: TakeoverCursorPayload;
+}
+
+export interface AgentPointerEvent {
+  readonly nodeId: string;
+  readonly pointer: AgentPointerPayload;
+}
+
+export interface AgentPointerClearedEvent {
+  readonly nodeId: string;
+  readonly sessionId?: string;
+  readonly reason: AgentPointerClearReason;
 }
 
 export interface TakeoverSelectOpenedEvent {
@@ -230,6 +246,8 @@ export interface FishtankDashboardBridgeApi {
 
   onStateChange(callback: (snapshot: GlobalViewSnapshot) => void): Unsubscribe;
   onTakeoverCursor(callback: (event: TakeoverCursorEvent) => void): Unsubscribe;
+  onAgentPointer?(callback: (event: AgentPointerEvent) => void): Unsubscribe;
+  onAgentPointerCleared?(callback: (event: AgentPointerClearedEvent) => void): Unsubscribe;
   onSelectOpened(callback: (event: TakeoverSelectOpenedEvent) => void): Unsubscribe;
   onFileChooserOpened(callback: (event: TakeoverFileChooserOpenedEvent) => void): Unsubscribe;
   onTakeoverRevoked(callback: (event: TakeoverRevokedEvent) => void): Unsubscribe;

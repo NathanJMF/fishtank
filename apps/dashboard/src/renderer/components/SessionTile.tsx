@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { SessionSummary } from '@fish/protocol';
+import type { AgentPointerStateEntry } from '../agent-pointer-state.js';
 import { makeTileKey, type FrameBus } from '../frame-bus.js';
+import { AgentCursorOverlay } from './AgentCursorOverlay.js';
 
 export interface SessionTileProps {
   nodeId: string;
@@ -8,6 +10,8 @@ export interface SessionTileProps {
   session: SessionSummary;
   privacyMasked: boolean;
   pinned: boolean;
+  agentPointer?: AgentPointerStateEntry | null;
+  showAgentCursor?: boolean;
   frameBus: FrameBus;
   onTogglePin: (tileKey: string) => void;
   onWatch: (nodeId: string, sessionId: string) => void;
@@ -44,6 +48,8 @@ export const SessionTile: React.FC<SessionTileProps> = ({
   session,
   privacyMasked,
   pinned,
+  agentPointer = null,
+  showAgentCursor = true,
   frameBus,
   onTogglePin,
   onWatch,
@@ -54,11 +60,47 @@ export const SessionTile: React.FC<SessionTileProps> = ({
   onVisibilityChange,
 }) => {
   const tileRef = useRef<HTMLElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
+    width: 480,
+    height: 300,
+  });
+  const [frameSize, setFrameSize] = useState<{ width: number; height: number } | null>(null);
 
   const tileKey = makeTileKey(nodeId, session.sessionId);
   const isMasked = privacyMasked || session.state === 'keeper_fill';
+
+  // Track rendered tile viewport size so object-contain cursor mapping stays pixel-accurate at any tile size.
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) {
+      return;
+    }
+
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setViewportSize((prev) =>
+          prev.width === rect.width && prev.height === rect.height
+            ? prev
+            : { width: rect.width, height: rect.height },
+        );
+      }
+    };
+
+    updateSize();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(updateSize);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+
+    window.addEventListener('resize', updateSize);
+    return () => window.removeEventListener('resize', updateSize);
+  }, []);
 
   // Bind imperative canvas directly to FrameBus (zero React state churn per frame).
   useEffect(() => {
@@ -69,8 +111,17 @@ export const SessionTile: React.FC<SessionTileProps> = ({
 
     return frameBus.subscribe(tileKey, {
       canvas,
-      onFrameRendered: () => {
+      onFrameRendered: (frame) => {
         setHasFrame(true);
+        const nextW = canvas.width > 0 ? canvas.width : frame.width;
+        const nextH = canvas.height > 0 ? canvas.height : frame.height;
+        if (nextW > 0 && nextH > 0) {
+          setFrameSize((prev) =>
+            prev && prev.width === nextW && prev.height === nextH
+              ? prev
+              : { width: nextW, height: nextH },
+          );
+        }
       },
     });
   }, [frameBus, tileKey]);
@@ -151,6 +202,7 @@ export const SessionTile: React.FC<SessionTileProps> = ({
       </header>
 
       <div
+        ref={viewportRef}
         className="ft-tile-viewport"
         role="button"
         tabIndex={0}
@@ -169,6 +221,20 @@ export const SessionTile: React.FC<SessionTileProps> = ({
           width={480}
           height={300}
           data-testid={`tile-canvas-${tileKey}`}
+        />
+
+        <AgentCursorOverlay
+          entry={agentPointer}
+          variant="tile"
+          containerWidth={viewportSize.width}
+          containerHeight={viewportSize.height}
+          contentWidth={frameSize?.width}
+          contentHeight={frameSize?.height}
+          activeTabId={session.activeTabId}
+          hidden={!showAgentCursor || session.state === 'paused' || session.state === 'closed'}
+          privacyMasked={isMasked}
+          humanControl={session.state === 'human_control'}
+          testIdPrefix={`tile-agent-cursor-${tileKey}`}
         />
 
         {!hasFrame && !isMasked && (

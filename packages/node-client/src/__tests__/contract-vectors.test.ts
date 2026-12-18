@@ -9,6 +9,7 @@ import {
   OwnerWsClientMessageSchema,
   RemoteInputEventSchema,
   SessionSummarySchema,
+  WsServerAgentPointerSchema,
   decodeBinaryFrame,
   encodeBinaryFrame,
   parseCidr,
@@ -72,6 +73,10 @@ const vectors = require('@fish/protocol/contract-vectors/v1.json') as {
   cidrParsing: {
     valid: string[];
     invalid: string[];
+  };
+  agentPointerEvents: {
+    valid: unknown[];
+    invalid: unknown[];
   };
 };
 
@@ -205,6 +210,29 @@ describe('@fish/protocol contract vectors v1.json', () => {
     }
     for (const invalid of vectors.cidrParsing.invalid) {
       expect(parseCidr(invalid)).toBeNull();
+    }
+  });
+
+  it('validates agentPointerEvents vectors (pointer.v1)', () => {
+    expect(vectors.agentPointerEvents.valid.length).toBeGreaterThan(0);
+    expect(vectors.agentPointerEvents.invalid.length).toBeGreaterThan(0);
+
+    for (const valid of vectors.agentPointerEvents.valid) {
+      expect(WsServerAgentPointerSchema.safeParse(valid).success).toBe(true);
+      const parsed = safeParseOwnerWsServerMessage(valid);
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.known).toBe(true);
+        if (parsed.known) {
+          expect(parsed.message.type).toBe('agent.pointer');
+        }
+      }
+    }
+
+    for (const invalid of vectors.agentPointerEvents.invalid) {
+      expect(WsServerAgentPointerSchema.safeParse(invalid).success).toBe(false);
+      const parsed = safeParseOwnerWsServerMessage(invalid);
+      expect(parsed.ok).toBe(false);
     }
   });
 });
