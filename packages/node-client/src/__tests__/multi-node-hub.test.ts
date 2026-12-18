@@ -1,0 +1,342 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { StreamTier } from '@fish/protocol';
+import { NodeCredentialProvider, type SafeStorageAdapter } from '../credential-provider.js';
+import { FishClient, type FishClientFrameEvent } from '../fish-client.js';
+import { MultiNodeHub, makeNodeSessionKey } from '../multi-node-hub.js';
+import { MockFishServer, makeSessionSummary } from './mock-fish-server.js';
+import { generateEcdsaCert } from './test-certs.js';
+
+const OWNER_TOKEN = `fown_${'2'.repeat(64)}`;
+
+const mockSafeStorage: SafeStorageAdapter = {
+  isEncryptionAvailable: () => true,
+  encryptString: (text) => Buffer.from(text, 'utf8'),
+  decryptString: (buf) => buf.toString('utf8'),
+};
+
+function waitForCondition(predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const timer = setInterval(() => {
+      if (predicate()) {
+        clearInterval(timer);
+        resolve();
+      } else if (Date.now() - start > timeoutMs) {
+        clearInterval(timer);
+        reject(new Error('Timed out waiting for condition'));
+      }
+    }, 15);
+  });
+}
+
+function getSubscribeMessages(server: MockFishServer): Array<Record<string, StreamTier>> {
+  return server.wsClientMessages
+    .filter((m): m is Extract<typeof m, { type: 'stream.subscribe' }> => m.type === 'stream.subscribe')
+    .map((m) => m.subscriptions);
+}
+
+describe('MultiNodeHub', () => {
+  const servers: MockFishServer[] = [];
+  const hubs: MultiNodeHub[] = [];
+
+  afterEach(async () => {
+    for (const h of hubs.splice(0)) {
+      h.closeAll();
+    }
+    for (const s of servers.splice(0)) {
+      await s.stop();
+    }
+  });
+
+  async function startNode(
+    nodeId: string,
+    sessionIds: string[],
+    provider: NodeCredentialProvider,
+  ): Promise<{ server: MockFishServer; client: FishClient }> {
+    const cert = generateEcdsaCert({
+      subject: { cn: nodeId },
+      ipv4Addresses: ['127.0.0.1'],
+    });
+    const server = new MockFishServer({
+      nodeId,
+      serverCert: cert,
+      expectedBearerToken: OWNER_TOKEN,
+      initialSessions: sessionIds.map((sessionId) => makeSessionSummary({ sessionId })),
+    });
+    servers.push(server);
+    await server.start();
+
+    const enc = provider.encryptBearerToken(OWNER_TOKEN);
+    const creds = provider.resolveCredentials(
+      nodeId,
+      { mode: 'safeStorage', encryptedTokenBase64: enc },
+      { layer: 'layer1_static' },
+    );
+
+    const client = new FishClient({
+      nodeId,
+      url: server.url,
+      layer: 'layer1_static',
+      tls: { mode: 'pinned_sha256', leafSha256: cert.sha256 },
+      credentials: creds,
+      reconnectBaseDelayMs: 60,
+      reconnectMaxDelayMs: 120,
+    });
+
+    return { server, client };
+  }
+
+  it('reconciles declarative subscriptions across window hide, takeover, grid view, diffing, and reconnect', async () => {
+    const provider = new NodeCredentialProvider({ safeStorage: mockSafeStorage });
+    const nodeA = await startNode('node-a', ['sess_a1', 'sess_a2', 'sess_a3'], provider);
+    const nodeB = await startNode('node-b', ['sess_b1', 'sess_b2'], provider);
+
+    const hub = new MultiNodeHub();
+    hubs.push(hub);
+
+    hub.addNode({ name: 'Node A', client: nodeA.client });
+    hub.addNode({ name: 'Node B', client: nodeB.client });
+
+    await Promise.all([nodeA.client.connect(), nodeB.client.connect()]);
+
+    await waitForCondition(
+      () => getSubscribeMessages(nodeA.server).length >= 1 && getSubscribeMessages(nodeB.server).length >= 1,
+    );
+
+    // 1. Grid view: visible tiles => 'thumb', watched tiles => 'watch', offscreen => 'none'
+    const gridView = {
+      dashboardWindowVisible: true,
+      activeTakeoverKey: null,
+      visibleTileKeys: [
+        makeNodeSessionKey('node-a', 'sess_a1'),
+        makeNodeSessionKey('node-b', 'sess_b1'),
+      ],
+      watchedTileKeys: [makeNodeSessionKey('node-a', 'sess_a2')],
+    };
+    hub.reconcileSubscriptions(gridView);
+
+    await waitForCondition(() => {
+      const aSubs = getSubscribeMessages(nodeA.server);
+      const bSubs = getSubscribeMessages(nodeB.server);
+      const lastA = aSubs[aSubs.length - 1];
+      const lastB = bSubs[bSubs.length - 1];
+      return lastA?.sess_a1 === 'thumb' && lastA?.sess_a2 === 'watch' && lastB?.sess_b1 === 'thumb';
+    });
+
+    expect(getSubscribeMessages(nodeA.server).at(-1)).toEqual({
+      sess_a1: 'thumb',
+      sess_a2: 'watch',
+      sess_a3: 'none',
+    });
+    expect(getSubscribeMessages(nodeB.server).at(-1)).toEqual({
+      sess_b1: 'thumb',
+      sess_b2: 'none',
+    });
+
+    // Diffing: calling reconcileSubscriptions with identical view sends NO redundant messages
+    const countABefore = getSubscribeMessages(nodeA.server).length;
+    const countBBefore = getSubscribeMessages(nodeB.server).length;
+    const diffRes = hub.reconcileSubscriptions(gridView);
+    expect(diffRes).toEqual({});
+    expect(getSubscribeMessages(nodeA.server).length).toBe(countABefore);
+    expect(getSubscribeMessages(nodeB.server).length).toBe(countBBefore);
+
+    // 2. Entering takeover: ONLY activeTakeoverKey gets 'takeover'; ALL other tiles on ALL nodes get 'none'
+    hub.reconcileSubscriptions({
+      ...gridView,
+      activeTakeoverKey: makeNodeSessionKey('node-a', 'sess_a1'),
+    });
+
+    await waitForCondition(() => {
+      const lastA = getSubscribeMessages(nodeA.server).at(-1);
+      const lastB = getSubscribeMessages(nodeB.server).at(-1);
+      return lastA?.sess_a1 === 'takeover' && lastB?.sess_b1 === 'none';
+    });
+
+    expect(getSubscribeMessages(nodeA.server).at(-1)).toEqual({
+      sess_a1: 'takeover',
+      sess_a2: 'none',
+      sess_a3: 'none',
+    });
+    expect(getSubscribeMessages(nodeB.server).at(-1)).toEqual({
+      sess_b1: 'none',
+      sess_b2: 'none',
+    });
+
+    // 3. Window hide: ALL tiles on ALL nodes immediately get 'none' (even if activeTakeoverKey was set)
+    hub.reconcileSubscriptions({
+      ...gridView,
+      dashboardWindowVisible: false,
+      activeTakeoverKey: makeNodeSessionKey('node-a', 'sess_a1'),
+    });
+
+    await waitForCondition(() => getSubscribeMessages(nodeA.server).at(-1)?.sess_a1 === 'none');
+    expect(getSubscribeMessages(nodeA.server).at(-1)).toEqual({
+      sess_a1: 'none',
+      sess_a2: 'none',
+      sess_a3: 'none',
+    });
+    expect(getSubscribeMessages(nodeB.server).at(-1)).toEqual({
+      sess_b1: 'none',
+      sess_b2: 'none',
+    });
+
+    // 4. Restore grid view and verify automatic subscription re-sync upon node reconnect
+    hub.reconcileSubscriptions(gridView);
+    await waitForCondition(() => getSubscribeMessages(nodeA.server).at(-1)?.sess_a1 === 'thumb');
+    const subsBeforeDrop = getSubscribeMessages(nodeA.server).length;
+
+    nodeA.server.dropAllWsConnections();
+    await waitForCondition(() => getSubscribeMessages(nodeA.server).length > subsBeforeDrop, 5_000);
+
+    expect(getSubscribeMessages(nodeA.server).at(-1)).toEqual({
+      sess_a1: 'thumb',
+      sess_a2: 'watch',
+      sess_a3: 'none',
+    });
+  });
+
+  it('aggregates Global View state, pending approval nodes, frames, and typed events', async () => {
+    const provider = new NodeCredentialProvider({ safeStorage: mockSafeStorage });
+    const nodeA = await startNode('node-agg', ['sess_1'], provider);
+
+    const hub = new MultiNodeHub({ maxActivityEvents: 2 });
+    hubs.push(hub);
+
+    hub.addNode({ name: 'Worker Agg', client: nodeA.client });
+    hub.addPendingApprovalNode({
+      nodeId: 'ephemeral-vm-99',
+      name: 'Ephemeral VM 99',
+      url: 'https://10.10.0.99:17421',
+      layer: 'layer3_discovered',
+      certSha256: 'd'.repeat(64),
+      announcedHost: '10.10.0.99',
+    });
+
+    const frames: FishClientFrameEvent[] = [];
+    const needsHumanEvents: string[] = [];
+    const tlsPendingIds: string[] = [];
+    const cursors: string[] = [];
+    const selectSessions: string[] = [];
+    const fileChooserSessions: string[] = [];
+
+    hub.on('frame', (f) => frames.push(f));
+    hub.on('needsHuman', (p) => needsHumanEvents.push(`${p.nodeId}:${p.session.sessionId}`));
+    hub.on('tlsPending', (p) => tlsPendingIds.push(p.approval.approvalId));
+    hub.on('takeoverCursor', (p) => cursors.push(p.cursor.cursor));
+    hub.on('selectOpened', (p) => selectSessions.push(p.select.sessionId));
+    hub.on('fileChooserOpened', (p) => fileChooserSessions.push(p.fileChooser.sessionId));
+
+    await nodeA.client.connect();
+
+    // Push live events from server
+    nodeA.server.broadcastJson({
+      type: 'session.updated',
+      session: makeSessionSummary({
+        sessionId: 'sess_1',
+        state: 'needs_human',
+        needsHumanReason: 'captcha',
+        needsHumanMessage: 'Verify challenge',
+      }),
+    });
+    nodeA.server.broadcastJson({
+      type: 'tls.pending',
+      approval: {
+        approvalId: 'tls_99',
+        sessionId: 'sess_1',
+        origin: 'https://192.168.10.5',
+        url: 'https://192.168.10.5/',
+        resolvedPrivateIp: '192.168.10.5',
+        leafSha256: 'e'.repeat(64),
+        subject: 'CN=device.example.local',
+        issuer: 'CN=device.example.local',
+        validFrom: '2026-01-01T00:00:00.000Z',
+        validTo: '2027-01-01T00:00:00.000Z',
+        errorCode: -202,
+        errorDescription: 'ERR_CERT_AUTHORITY_INVALID',
+        isSelfSigned: true,
+        sanList: ['192.168.10.5'],
+        requestedAt: '2026-12-18T00:00:00.000Z',
+      },
+    });
+    nodeA.server.broadcastJson({
+      type: 'takeover.cursor',
+      sessionId: 'sess_1',
+      cursor: 'pointer',
+    });
+    nodeA.server.broadcastJson({
+      type: 'takeover.select_opened',
+      sessionId: 'sess_1',
+      rect: { x: 10, y: 20, width: 120, height: 30 },
+      options: [{ value: 'a', label: 'A', disabled: false, selected: true }],
+      selectedValues: ['a'],
+      multiple: false,
+    });
+    nodeA.server.broadcastJson({
+      type: 'takeover.file_chooser_opened',
+      sessionId: 'sess_1',
+      mode: 'selectSingle',
+    });
+
+    // Ring buffer capacity = 2; emit 3 events
+    for (const id of ['evt_1', 'evt_2', 'evt_3']) {
+      nodeA.server.broadcastJson({
+        type: 'activity.event',
+        event: {
+          id,
+          sessionId: 'sess_1',
+          timestamp: '2026-12-18T00:00:00.000Z',
+          kind: 'navigation',
+          summary: `Event ${id}`,
+        },
+      });
+    }
+
+    nodeA.server.broadcastBinaryFrame({ sessionId: 'sess_1', seq: 1 });
+
+    await waitForCondition(
+      () =>
+        frames.length === 1 &&
+        needsHumanEvents.length === 1 &&
+        tlsPendingIds.length === 1 &&
+        cursors.length === 1 &&
+        selectSessions.length === 1 &&
+        fileChooserSessions.length === 1 &&
+        hub.getSnapshot().activity.length === 2,
+    );
+
+    const snapshot = hub.getSnapshot();
+    expect(snapshot.nodes).toHaveLength(2);
+    expect(snapshot.nodes.find((n) => n.nodeId === 'node-agg')?.status).toBe('online');
+    expect(snapshot.nodes.find((n) => n.nodeId === 'ephemeral-vm-99')?.status).toBe(
+      'pending_approval',
+    );
+    expect(snapshot.activity.map((e) => e.id)).toEqual(['evt_2', 'evt_3']);
+    expect(needsHumanEvents).toEqual(['node-agg:sess_1']);
+    expect(tlsPendingIds).toEqual(['tls_99']);
+    expect(cursors).toEqual(['pointer']);
+    expect(selectSessions).toEqual(['sess_1']);
+    expect(fileChooserSessions).toEqual(['sess_1']);
+
+    // Verify atomic pause forwarding via hub.releaseActiveTakeover
+    const lease = await hub.acquireTakeover('node-agg', 'sess_1');
+    expect(hub.getActiveTakeover()?.leaseId).toBe(lease.leaseId);
+
+    await hub.releaseActiveTakeover({
+      humanNote: 'Hold for inspection',
+      keepViewport: false,
+      pause: true,
+    });
+    expect(hub.getActiveTakeover()).toBeNull();
+
+    const releaseMsg = nodeA.server.wsClientMessages.find((m) => m.type === 'takeover.release');
+    expect(releaseMsg).toEqual({
+      type: 'takeover.release',
+      sessionId: 'sess_1',
+      leaseId: lease.leaseId,
+      humanNote: 'Hold for inspection',
+      keepViewport: false,
+      pause: true,
+    });
+  });
+});

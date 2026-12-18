@@ -1,0 +1,402 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+env:
+  CI: "true"
+  CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+jobs:
+  prepare-release:
+    name: Create or Reset Forgejo Release
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Stage initial release notes asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-${FORGEJO_REF_NAME:-dev}}"
+          rm -rf init-release
+          mkdir -p init-release
+          cat > init-release/RELEASE_NOTES.txt <<EOF
+          Fishtank ${TAG}
+
+          Owner Global View desktop dashboard for aggregating remote Fish browser nodes.
+          Checksums for all platform binaries are published in SHA256SUMS.txt.
+          EOF
+
+      - name: Initialize Forgejo Release
+        uses: https://code.forgejo.org/actions/forgejo-release@v2
+        with:
+          direction: upload
+          url: ${{ forgejo.server_url }}
+          repo: ${{ forgejo.repository }}
+          sha: ${{ forgejo.sha }}
+          tag: ${{ github.ref_name }}
+          title: "Fishtank ${{ github.ref_name }}"
+          release-dir: init-release
+          override: true
+          token: ${{ secrets.FORGEJO_TOKEN || forgejo.token || secrets.GITHUB_TOKEN }}
+
+  build-windows:
+    name: Package Windows (NSIS + Portable ZIP)
+    needs:
+      - prepare-release
+    runs-on: windows-x64
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Create ephemeral UTF-8 (no BOM) npmrc for @fish registry
+        shell: pwsh
+        env:
+          FISH_PACKAGES_TOKEN: ${{ secrets.FISH_PACKAGES_TOKEN }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN || forgejo.token || secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $serverUrl = ($env:GITHUB_SERVER_URL, $env:FORGEJO_SERVER_URL | Where-Object { $_ } | Select-Object -First 1)
+          if (-not $serverUrl) { throw "Missing GITHUB_SERVER_URL / FORGEJO_SERVER_URL" }
+          $serverUrl = $serverUrl.TrimEnd('/')
+
+          $owner = ($env:GITHUB_REPOSITORY_OWNER, $env:FORGEJO_REPOSITORY_OWNER | Where-Object { $_ } | Select-Object -First 1)
+          if (-not $owner -and $env:GITHUB_REPOSITORY) {
+            $owner = ($env:GITHUB_REPOSITORY -split '/')[0]
+          }
+          if (-not $owner) { throw "Missing GITHUB_REPOSITORY_OWNER" }
+
+          $registryHost = $serverUrl -replace '^https?://', ''
+          $token = ($env:FISH_PACKAGES_TOKEN, $env:FORGEJO_TOKEN, $env:GITHUB_TOKEN | Where-Object { $_ } | Select-Object -First 1)
+          if (-not $token) { throw "Missing registry auth token (FISH_PACKAGES_TOKEN / FORGEJO_TOKEN / GITHUB_TOKEN)" }
+
+          $tempDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+          New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+          $npmrcPath = Join-Path $tempDir "fish-ci.npmrc"
+          $lines = @(
+            "node-linker=hoisted"
+            "@fish:registry=$serverUrl/api/packages/$owner/npm/"
+            "//$registryHost/api/packages/$owner/npm/:_authToken=$token"
+          )
+          [System.IO.File]::WriteAllText(
+            $npmrcPath,
+            (($lines -join "`n") + "`n"),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          Add-Content -Path $env:GITHUB_ENV -Value "NPM_CONFIG_USERCONFIG=$npmrcPath"
+
+      - name: Install, build, typecheck, and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install failed with exit code $LASTEXITCODE" }
+          pnpm -r build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm -r build failed with exit code $LASTEXITCODE" }
+          pnpm -r typecheck
+          if ($LASTEXITCODE -ne 0) { throw "pnpm -r typecheck failed with exit code $LASTEXITCODE" }
+          pnpm -r test
+          if ($LASTEXITCODE -ne 0) { throw "pnpm -r test failed with exit code $LASTEXITCODE" }
+
+      - name: Build Windows NSIS installer and portable ZIP
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          GITHUB_TOKEN: ""
+          GH_TOKEN: ""
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if (-not $tag) { $tag = $env:FORGEJO_REF_NAME }
+          if (-not $tag) { throw "Release tag ref name is missing" }
+
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist-release, dist-checksums
+          New-Item -ItemType Directory -Force -Path dist-release, dist-checksums | Out-Null
+
+          pnpm --filter @fishtank/dashboard exec electron-builder --win nsis zip --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { throw "electron-builder exited with code $LASTEXITCODE" }
+
+          $searchDirs = @("apps/dashboard/release", "apps/dashboard/dist-electron", "apps/dashboard/out")
+          $found = @()
+          foreach ($dir in $searchDirs) {
+            if (Test-Path $dir) {
+              $found += Get-ChildItem -Path $dir -File | Where-Object { ($_.Extension -in '.exe', '.zip') -and ($_.Name -notlike '*__uninstaller*') }
+            }
+          }
+          if ($found.Count -eq 0) {
+            throw "No Windows NSIS (.exe) or portable (.zip) artifacts found after electron-builder"
+          }
+
+          $checksumLines = @()
+          foreach ($file in ($found | Sort-Object Name)) {
+            $dest = Join-Path "dist-release" $file.Name
+            Copy-Item -Path $file.FullName -Destination $dest -Force
+            $hash = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$hash  $($file.Name)"
+          }
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Resolve-Path "dist-checksums").Path "SHA256SUMS-windows.txt"),
+            (($checksumLines -join "`n") + "`n"),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          Get-ChildItem dist-release
+          Get-Content dist-checksums/SHA256SUMS-windows.txt
+
+      - name: Upload Windows release assets directly to Forgejo Release
+        shell: pwsh
+        env:
+          FORGEJO_SERVER_URL: ${{ forgejo.server_url }}
+          FORGEJO_REPOSITORY: ${{ forgejo.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN || forgejo.token || secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/upload-release-assets.mjs dist-release
+          if ($LASTEXITCODE -ne 0) { throw "upload-release-assets.mjs failed with exit code $LASTEXITCODE" }
+
+      - name: Upload Windows checksums artifact
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: fishtank-checksums-windows
+          path: dist-checksums/SHA256SUMS-windows.txt
+          if-no-files-found: error
+
+      - name: Cleanup ephemeral npmrc
+        if: always()
+        shell: pwsh
+        run: |
+          $tempDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+          $candidates = @($env:NPM_CONFIG_USERCONFIG, (Join-Path $tempDir "fish-ci.npmrc")) | Where-Object { $_ } | Select-Object -Unique
+          foreach ($path in $candidates) {
+            if (Test-Path -LiteralPath $path) {
+              Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+  build-linux:
+    name: Package Linux (.deb + .tar.gz)
+    needs:
+      - prepare-release
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Prepare non-root builder and ephemeral npmrc for @fish registry
+        shell: bash
+        env:
+          FISH_PACKAGES_TOKEN: ${{ secrets.FISH_PACKAGES_TOKEN }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN || forgejo.token || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "$(id -u)" -eq 0 ]; then
+            id -u builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
+            chown -R builder:builder "$PWD"
+          fi
+
+          SERVER_URL="${GITHUB_SERVER_URL:-${FORGEJO_SERVER_URL:-}}"
+          SERVER_URL="${SERVER_URL%/}"
+          OWNER="${GITHUB_REPOSITORY_OWNER:-${FORGEJO_REPOSITORY_OWNER:-}}"
+          if [ -z "$OWNER" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+            OWNER="${GITHUB_REPOSITORY%%/*}"
+          fi
+          REGISTRY_HOST="${SERVER_URL#https://}"
+          REGISTRY_HOST="${REGISTRY_HOST#http://}"
+          TOKEN="${FISH_PACKAGES_TOKEN:-${FORGEJO_TOKEN:-${GITHUB_TOKEN:-}}}"
+
+          if [ -z "$SERVER_URL" ] || [ -z "$OWNER" ] || [ -z "$REGISTRY_HOST" ] || [ -z "$TOKEN" ]; then
+            echo "Missing Forgejo registry context (SERVER_URL/OWNER/TOKEN)" >&2
+            exit 1
+          fi
+
+          NPMRC_PATH="${RUNNER_TEMP:-/tmp}/fish-ci.npmrc"
+          mkdir -p "$(dirname "$NPMRC_PATH")"
+          umask 077
+          cat > "$NPMRC_PATH" <<EOF
+          node-linker=hoisted
+          @fish:registry=${SERVER_URL}/api/packages/${OWNER}/npm/
+          //${REGISTRY_HOST}/api/packages/${OWNER}/npm/:_authToken=${TOKEN}
+          EOF
+          chmod 600 "$NPMRC_PATH"
+
+          if [ "$(id -u)" -eq 0 ]; then
+            chown builder:builder "$NPMRC_PATH"
+            if ! runuser -u builder -- test -r "$NPMRC_PATH"; then
+              rm -f "$NPMRC_PATH"
+              NPMRC_PATH="/tmp/fish-ci.npmrc"
+              cat > "$NPMRC_PATH" <<EOF
+          node-linker=hoisted
+          @fish:registry=${SERVER_URL}/api/packages/${OWNER}/npm/
+          //${REGISTRY_HOST}/api/packages/${OWNER}/npm/:_authToken=${TOKEN}
+          EOF
+              chown builder:builder "$NPMRC_PATH"
+              chmod 600 "$NPMRC_PATH"
+            fi
+          fi
+
+          echo "NPM_CONFIG_USERCONFIG=${NPMRC_PATH}" >> "$GITHUB_ENV"
+
+      - name: Build, test, and package Linux (.deb + .tar.gz) as non-root builder
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          ELECTRON_EXTRA_LAUNCH_ARGS: "--ozone-platform=x11 --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --no-sandbox"
+          GITHUB_TOKEN: ""
+          GH_TOKEN: ""
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-${FORGEJO_REF_NAME:-}}"
+          if [ -z "$TAG" ]; then
+            echo "Release tag ref name is missing" >&2
+            exit 1
+          fi
+
+          BUILD_SCRIPT="$(mktemp /tmp/build-fishtank-linux.XXXXXX.sh)"
+          trap 'rm -f "$BUILD_SCRIPT"' EXIT
+          cat > "$BUILD_SCRIPT" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN
+
+          pnpm install --frozen-lockfile
+          pnpm -r build
+          pnpm -r typecheck
+
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a pnpm -r test
+          else
+            pnpm -r test
+          fi
+
+          rm -rf dist-release dist-checksums
+          mkdir -p dist-release dist-checksums
+
+          # Package desktop dashboard (.deb + unpacked dir for portable .tar.gz)
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a pnpm --filter @fishtank/dashboard exec electron-builder --linux deb --x64 --publish never
+          else
+            pnpm --filter @fishtank/dashboard exec electron-builder --linux deb --x64 --publish never
+          fi
+
+          FOUND_LINUX=0
+          for dir in apps/dashboard/release apps/dashboard/dist-electron apps/dashboard/out; do
+            if [ -d "$dir" ]; then
+              while IFS= read -r -d '' file; do
+                cp -f "$file" "dist-release/$(basename "$file")"
+                FOUND_LINUX=1
+              done < <(find "$dir" -maxdepth 1 -type f \( -name '*.deb' -o -name '*.tar.gz' \) -print0)
+            fi
+          done
+          if [ "$FOUND_LINUX" -eq 0 ]; then
+            echo "No Linux .deb artifacts found after electron-builder" >&2
+            exit 1
+          fi
+
+          # Create Linux portable .tar.gz from fuse-flipped linux-unpacked directory
+          VERSION="${TAG#v}"
+          if [ -d "apps/dashboard/release/linux-unpacked" ]; then
+            TAR_STAGE="$(mktemp -d)"
+            ln -s "$PWD/apps/dashboard/release/linux-unpacked" "$TAR_STAGE/fishtank-${VERSION}-linux-x64"
+            tar -chzf "dist-release/fishtank-${VERSION}-linux-x64.tar.gz" -C "$TAR_STAGE" "fishtank-${VERSION}-linux-x64"
+            rm -rf "$TAR_STAGE"
+          else
+            echo "apps/dashboard/release/linux-unpacked directory missing" >&2
+            exit 1
+          fi
+
+          (
+            cd dist-release
+            LC_ALL=C find . -maxdepth 1 -type f -printf '%P\0' | sort -z | xargs -0 sha256sum > ../dist-checksums/SHA256SUMS-linux.txt
+          )
+
+          ls -lh dist-release
+          cat dist-checksums/SHA256SUMS-linux.txt
+          EOF
+          chmod 755 "$BUILD_SCRIPT"
+
+          if [ "$(id -u)" -eq 0 ]; then
+            runuser -u builder -- env \
+              HOME=/home/builder \
+              CI=true \
+              CSC_IDENTITY_AUTO_DISCOVERY=false \
+              NPM_CONFIG_USERCONFIG="$NPM_CONFIG_USERCONFIG" \
+              ELECTRON_EXTRA_LAUNCH_ARGS="$ELECTRON_EXTRA_LAUNCH_ARGS" \
+              TAG="$TAG" \
+              ${NODE_EXTRA_CA_CERTS:+NODE_EXTRA_CA_CERTS="$NODE_EXTRA_CA_CERTS"} \
+              bash "$BUILD_SCRIPT"
+          else
+            CI=true \
+              CSC_IDENTITY_AUTO_DISCOVERY=false \
+              NPM_CONFIG_USERCONFIG="$NPM_CONFIG_USERCONFIG" \
+              ELECTRON_EXTRA_LAUNCH_ARGS="$ELECTRON_EXTRA_LAUNCH_ARGS" \
+              TAG="$TAG" \
+              bash "$BUILD_SCRIPT"
+          fi
+
+      - name: Upload Linux release assets directly to Forgejo Release
+        shell: bash
+        env:
+          FORGEJO_SERVER_URL: ${{ forgejo.server_url }}
+          FORGEJO_REPOSITORY: ${{ forgejo.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN || forgejo.token || secrets.GITHUB_TOKEN }}
+        run: node scripts/upload-release-assets.mjs dist-release
+
+      - name: Upload Linux checksums artifact
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: fishtank-checksums-linux
+          path: dist-checksums/SHA256SUMS-linux.txt
+          if-no-files-found: error
+
+      - name: Cleanup ephemeral npmrc
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${NPM_CONFIG_USERCONFIG:-}" "${RUNNER_TEMP:-/tmp}/fish-ci.npmrc" "/tmp/fish-ci.npmrc"
+
+  publish-release:
+    name: Aggregate SHA256SUMS & Finalize Forgejo Release
+    needs:
+      - build-windows
+      - build-linux
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Download Windows checksums
+        uses: https://code.forgejo.org/forgejo/download-artifact@v4
+        with:
+          name: fishtank-checksums-windows
+          path: checksums-in
+
+      - name: Download Linux checksums
+        uses: https://code.forgejo.org/forgejo/download-artifact@v4
+        with:
+          name: fishtank-checksums-linux
+          path: checksums-in
+
+      - name: Merge and sort SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf final-checksums
+          mkdir -p final-checksums
+          LC_ALL=C sort -k2 checksums-in/SHA256SUMS-windows.txt checksums-in/SHA256SUMS-linux.txt > final-checksums/SHA256SUMS.txt
+          cat final-checksums/SHA256SUMS.txt
+
+      - name: Upload aggregated SHA256SUMS.txt to Forgejo Release
+        shell: bash
+        env:
+          FORGEJO_SERVER_URL: ${{ forgejo.server_url }}
+          FORGEJO_REPOSITORY: ${{ forgejo.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN || forgejo.token || secrets.GITHUB_TOKEN }}
+        run: node scripts/upload-release-assets.mjs final-checksums

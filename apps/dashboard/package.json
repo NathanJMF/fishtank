@@ -1,0 +1,40 @@
+{
+  "name": "@fishtank/dashboard",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Fishtank Owner Global View Electron desktop dashboard for remote Fish browser nodes",
+  "author": "Fishtank Contributors <fishtank@example.invalid>",
+  "type": "module",
+  "main": "./dist/main/app.js",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "build:main": "tsc -p tsconfig.main.json",
+    "build:preload": "node -e \"require('node:fs').rmSync('dist/preload',{recursive:true,force:true})\" && pnpm exec esbuild src/preload/index.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist/preload/index.js && node -e \"const fs=require('node:fs');fs.mkdirSync('dist/preload',{recursive:true});fs.writeFileSync('dist/preload/package.json',JSON.stringify({type:'commonjs'})+'\\n')\"",
+    "build:renderer": "vite build",
+    "build": "pnpm run build:main && pnpm run build:preload && pnpm run build:renderer",
+    "test": "vitest run",
+    "pack:win": "pnpm run build && electron-builder --win --x64 --config electron-builder.yml",
+    "pack:linux": "pnpm run build && electron-builder --linux --x64 --config electron-builder.yml"
+  },
+  "dependencies": {
+    "@fish/protocol": "file:../../vendor/fish-protocol-0.2.0.tgz",
+    "@fishtank/node-client": "workspace:*",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zod": "^3.24.4"
+  },
+  "devDependencies": {
+    "@electron/fuses": "^1.8.0",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "35.7.5",
+    "electron-builder": "^26.0.12",
+    "jsdom": "^26.0.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.2.0",
+    "vitest": "^3.1.4"
+  }
+}

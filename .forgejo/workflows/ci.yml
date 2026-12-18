@@ -1,0 +1,281 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+env:
+  CI: "true"
+  CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+jobs:
+  test-linux:
+    name: Build, Typecheck & Test (Linux x64)
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Prepare non-root builder and ephemeral npmrc for @fish registry
+        shell: bash
+        env:
+          FISH_PACKAGES_TOKEN: ${{ secrets.FISH_PACKAGES_TOKEN }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN || forgejo.token || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "$(id -u)" -eq 0 ]; then
+            id -u builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
+            chown -R builder:builder "$PWD"
+          fi
+
+          SERVER_URL="${GITHUB_SERVER_URL:-${FORGEJO_SERVER_URL:-}}"
+          SERVER_URL="${SERVER_URL%/}"
+          OWNER="${GITHUB_REPOSITORY_OWNER:-${FORGEJO_REPOSITORY_OWNER:-}}"
+          if [ -z "$OWNER" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+            OWNER="${GITHUB_REPOSITORY%%/*}"
+          fi
+          REGISTRY_HOST="${SERVER_URL#https://}"
+          REGISTRY_HOST="${REGISTRY_HOST#http://}"
+          TOKEN="${FISH_PACKAGES_TOKEN:-${FORGEJO_TOKEN:-${GITHUB_TOKEN:-}}}"
+
+          if [ -z "$SERVER_URL" ] || [ -z "$OWNER" ] || [ -z "$REGISTRY_HOST" ] || [ -z "$TOKEN" ]; then
+            echo "Missing Forgejo registry context (SERVER_URL/OWNER/TOKEN)" >&2
+            exit 1
+          fi
+
+          NPMRC_PATH="${RUNNER_TEMP:-/tmp}/fish-ci.npmrc"
+          mkdir -p "$(dirname "$NPMRC_PATH")"
+          umask 077
+          cat > "$NPMRC_PATH" <<EOF
+          node-linker=hoisted
+          @fish:registry=${SERVER_URL}/api/packages/${OWNER}/npm/
+          //${REGISTRY_HOST}/api/packages/${OWNER}/npm/:_authToken=${TOKEN}
+          EOF
+          chmod 600 "$NPMRC_PATH"
+
+          if [ "$(id -u)" -eq 0 ]; then
+            chown builder:builder "$NPMRC_PATH"
+            if ! runuser -u builder -- test -r "$NPMRC_PATH"; then
+              rm -f "$NPMRC_PATH"
+              NPMRC_PATH="/tmp/fish-ci.npmrc"
+              cat > "$NPMRC_PATH" <<EOF
+          node-linker=hoisted
+          @fish:registry=${SERVER_URL}/api/packages/${OWNER}/npm/
+          //${REGISTRY_HOST}/api/packages/${OWNER}/npm/:_authToken=${TOKEN}
+          EOF
+              chown builder:builder "$NPMRC_PATH"
+              chmod 600 "$NPMRC_PATH"
+            fi
+          fi
+
+          echo "NPM_CONFIG_USERCONFIG=${NPMRC_PATH}" >> "$GITHUB_ENV"
+          command -v xvfb-run >/dev/null 2>&1 || echo "xvfb-run not installed; running tests without virtual display"
+          node --version
+          pnpm --version
+
+      - name: Install, build, typecheck, and test as non-root builder
+        shell: bash
+        env:
+          ELECTRON_EXTRA_LAUNCH_ARGS: "--ozone-platform=x11 --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --no-sandbox"
+        run: |
+          set -euo pipefail
+          CI_SCRIPT="$(mktemp /tmp/fishtank-ci-linux.XXXXXX.sh)"
+          trap 'rm -f "$CI_SCRIPT"' EXIT
+          cat > "$CI_SCRIPT" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm -r build
+          pnpm -r typecheck
+
+          node -e "const fs = require('node:fs'); const p = require.resolve('@fish/protocol/contract-vectors/v1.json'); const parsed = JSON.parse(fs.readFileSync(p, 'utf8')); if (!parsed || typeof parsed !== 'object') process.exit(1);"
+
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a pnpm -r test
+          else
+            pnpm -r test
+          fi
+          EOF
+          chmod 755 "$CI_SCRIPT"
+
+          if [ "$(id -u)" -eq 0 ]; then
+            runuser -u builder -- env \
+              HOME=/home/builder \
+              CI=true \
+              CSC_IDENTITY_AUTO_DISCOVERY=false \
+              NPM_CONFIG_USERCONFIG="$NPM_CONFIG_USERCONFIG" \
+              ELECTRON_EXTRA_LAUNCH_ARGS="$ELECTRON_EXTRA_LAUNCH_ARGS" \
+              ${NODE_EXTRA_CA_CERTS:+NODE_EXTRA_CA_CERTS="$NODE_EXTRA_CA_CERTS"} \
+              bash "$CI_SCRIPT"
+          else
+            bash "$CI_SCRIPT"
+          fi
+
+      - name: Cleanup ephemeral npmrc
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${NPM_CONFIG_USERCONFIG:-}" "${RUNNER_TEMP:-/tmp}/fish-ci.npmrc" "/tmp/fish-ci.npmrc"
+
+  test-windows:
+    name: Build, Typecheck & Test (Windows x64)
+    runs-on: windows-x64
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Create ephemeral UTF-8 (no BOM) npmrc for @fish registry
+        shell: pwsh
+        env:
+          FISH_PACKAGES_TOKEN: ${{ secrets.FISH_PACKAGES_TOKEN }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN || forgejo.token || secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $serverUrl = ($env:GITHUB_SERVER_URL, $env:FORGEJO_SERVER_URL | Where-Object { $_ } | Select-Object -First 1)
+          if (-not $serverUrl) { throw "Missing GITHUB_SERVER_URL / FORGEJO_SERVER_URL" }
+          $serverUrl = $serverUrl.TrimEnd('/')
+
+          $owner = ($env:GITHUB_REPOSITORY_OWNER, $env:FORGEJO_REPOSITORY_OWNER | Where-Object { $_ } | Select-Object -First 1)
+          if (-not $owner -and $env:GITHUB_REPOSITORY) {
+            $owner = ($env:GITHUB_REPOSITORY -split '/')[0]
+          }
+          if (-not $owner) { throw "Missing GITHUB_REPOSITORY_OWNER" }
+
+          $registryHost = $serverUrl -replace '^https?://', ''
+          $token = ($env:FISH_PACKAGES_TOKEN, $env:FORGEJO_TOKEN, $env:GITHUB_TOKEN | Where-Object { $_ } | Select-Object -First 1)
+          if (-not $token) { throw "Missing registry auth token (FISH_PACKAGES_TOKEN / FORGEJO_TOKEN / GITHUB_TOKEN)" }
+
+          $tempDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+          New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+          $npmrcPath = Join-Path $tempDir "fish-ci.npmrc"
+          $lines = @(
+            "node-linker=hoisted"
+            "@fish:registry=$serverUrl/api/packages/$owner/npm/"
+            "//$registryHost/api/packages/$owner/npm/:_authToken=$token"
+          )
+          [System.IO.File]::WriteAllText(
+            $npmrcPath,
+            (($lines -join "`n") + "`n"),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          Add-Content -Path $env:GITHUB_ENV -Value "NPM_CONFIG_USERCONFIG=$npmrcPath"
+          node --version
+          pnpm --version
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install failed with exit code $LASTEXITCODE" }
+
+      - name: Build all workspace packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm -r build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm -r build failed with exit code $LASTEXITCODE" }
+
+      - name: Typecheck all workspace packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm -r typecheck
+          if ($LASTEXITCODE -ne 0) { throw "pnpm -r typecheck failed with exit code $LASTEXITCODE" }
+
+      - name: Verify @fish/protocol contract vectors
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node -e "const fs = require('node:fs'); const p = require.resolve('@fish/protocol/contract-vectors/v1.json'); const parsed = JSON.parse(fs.readFileSync(p, 'utf8')); if (!parsed || typeof parsed !== 'object') process.exit(1);"
+          if ($LASTEXITCODE -ne 0) { throw "Contract vectors validation failed with exit code $LASTEXITCODE" }
+
+      - name: Run unit and integration tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm -r test
+          if ($LASTEXITCODE -ne 0) { throw "pnpm -r test failed with exit code $LASTEXITCODE" }
+
+      - name: Cleanup ephemeral npmrc
+        if: always()
+        shell: pwsh
+        run: |
+          $tempDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+          $candidates = @($env:NPM_CONFIG_USERCONFIG, (Join-Path $tempDir "fish-ci.npmrc")) | Where-Object { $_ } | Select-Object -Unique
+          foreach ($path in $candidates) {
+            if (Test-Path -LiteralPath $path) {
+              Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+  test-arch:
+    name: Build, Typecheck & Test (Arch Linux x64)
+    runs-on: archlinux
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Create ephemeral npmrc for @fish registry
+        shell: bash
+        env:
+          FISH_PACKAGES_TOKEN: ${{ secrets.FISH_PACKAGES_TOKEN }}
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN || forgejo.token || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SERVER_URL="${GITHUB_SERVER_URL:-${FORGEJO_SERVER_URL:-}}"
+          SERVER_URL="${SERVER_URL%/}"
+          OWNER="${GITHUB_REPOSITORY_OWNER:-${FORGEJO_REPOSITORY_OWNER:-}}"
+          if [ -z "$OWNER" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+            OWNER="${GITHUB_REPOSITORY%%/*}"
+          fi
+          REGISTRY_HOST="${SERVER_URL#https://}"
+          REGISTRY_HOST="${REGISTRY_HOST#http://}"
+          TOKEN="${FISH_PACKAGES_TOKEN:-${FORGEJO_TOKEN:-${GITHUB_TOKEN:-}}}"
+
+          if [ -z "$SERVER_URL" ] || [ -z "$OWNER" ] || [ -z "$REGISTRY_HOST" ] || [ -z "$TOKEN" ]; then
+            echo "Missing Forgejo registry context (SERVER_URL/OWNER/TOKEN)" >&2
+            exit 1
+          fi
+
+          NPMRC_PATH="${RUNNER_TEMP:-/tmp}/fish-ci.npmrc"
+          mkdir -p "$(dirname "$NPMRC_PATH")"
+          umask 077
+          cat > "$NPMRC_PATH" <<EOF
+          node-linker=hoisted
+          @fish:registry=${SERVER_URL}/api/packages/${OWNER}/npm/
+          //${REGISTRY_HOST}/api/packages/${OWNER}/npm/:_authToken=${TOKEN}
+          EOF
+          chmod 600 "$NPMRC_PATH"
+          echo "NPM_CONFIG_USERCONFIG=${NPMRC_PATH}" >> "$GITHUB_ENV"
+
+      - name: Install, build, typecheck, and test on Arch Linux
+        shell: bash
+        env:
+          ELECTRON_EXTRA_LAUNCH_ARGS: "--ozone-platform=x11 --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --no-sandbox"
+        run: |
+          set -euo pipefail
+          if ! command -v pnpm >/dev/null 2>&1; then
+            corepack enable || npm install -g pnpm
+          fi
+          node --version
+          pnpm --version
+          pnpm install --frozen-lockfile
+          pnpm -r build
+          pnpm -r typecheck
+
+          node -e "const fs = require('node:fs'); const p = require.resolve('@fish/protocol/contract-vectors/v1.json'); const parsed = JSON.parse(fs.readFileSync(p, 'utf8')); if (!parsed || typeof parsed !== 'object') process.exit(1);"
+
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a pnpm -r test
+          else
+            pnpm -r test
+          fi
+
+      - name: Cleanup ephemeral npmrc
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${NPM_CONFIG_USERCONFIG:-}" "${RUNNER_TEMP:-/tmp}/fish-ci.npmrc"

@@ -1,0 +1,58 @@
+appId: local.homelab.fishtank
+productName: Fishtank
+copyright: Copyright © 2026 Fishtank Contributors
+electronVersion: "35.7.5"
+electronLanguages:
+  - en-US
+artifactName: "fishtank-${version}-${os}-${arch}.${ext}"
+asar: true
+npmRebuild: false
+publish: null
+afterPack: ./scripts/flip-fuses.mjs
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - package.json
+  - "!dist/main/__tests__/**"
+  - "!**/*.map"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+  signAndEditExecutable: false
+
+nsis:
+  artifactName: "fishtank-setup-${version}-${arch}.${ext}"
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+
+linux:
+  maintainer: "Fishtank Contributors <fishtank@example.invalid>"
+  category: Development
+  executableName: fishtank
+  target:
+    - target: deb
+      arch:
+        - x64
+    - target: tar.gz
+      arch:
+        - x64
+
+mac:
+  category: public.app-category.developer-tools
+  target:
+    - target: zip
+      arch:
+        - arm64
+        - x64

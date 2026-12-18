@@ -1,0 +1,19 @@
+{
+  "name": "fishtank",
+  "private": true,
+  "version": "0.2.0",
+  "description": "Owner Global View desktop dashboard for aggregating remote Fish browser nodes",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "build": "pnpm -r build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}
