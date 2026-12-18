@@ -259,6 +259,9 @@ describe('registerDashboardIpcHandlers', () => {
     const credentialProvider = new NodeCredentialProvider({ safeStorage: fakeSafeStorage });
     const hub = new MultiNodeHub();
 
+    const onSetFullscreenSpy = vi.fn((fs: boolean) => fs);
+    const reconcileSpy = vi.spyOn(hub, 'reconcileSubscriptions');
+
     const disposable = registerDashboardIpcHandlers({
       ipcMain,
       webContents,
@@ -269,6 +272,7 @@ describe('registerDashboardIpcHandlers', () => {
       isWindowVisible: () => true,
       onRefreshNodes: async () => ({ warnings: [] }),
       onRequestFramePort: () => true,
+      onSetFullscreen: onSetFullscreenSpy,
     });
 
     // Retired single-host WebContentsView overlay channels must NOT exist.
@@ -400,6 +404,37 @@ describe('registerDashboardIpcHandlers', () => {
         tabId: 'tab_02',
       }),
     ).rejects.toThrow(/No active takeover lease/);
+
+    // STREAM_SET_VIEW_STATE forwards focusedWatchKey cleanly and rejects unknown extra keys.
+    expect(
+      await handlers.get(DASHBOARD_IPC_CHANNELS.STREAM_SET_VIEW_STATE)!(authorizedEvent, {
+        activeTakeoverKey: null,
+        focusedWatchKey: 'node-a:sess-1',
+        visibleTileKeys: [],
+        watchedTileKeys: [],
+      }),
+    ).toEqual({ ok: true });
+    expect(reconcileSpy).toHaveBeenCalledWith({
+      dashboardWindowVisible: true,
+      activeTakeoverKey: null,
+      focusedWatchKey: 'node-a:sess-1',
+      visibleTileKeys: [],
+      watchedTileKeys: [],
+    });
+
+    // WINDOW_SET_FULLSCREEN validates strict boolean payload and delegates to onSetFullscreen.
+    expect(
+      await handlers.get(DASHBOARD_IPC_CHANNELS.WINDOW_SET_FULLSCREEN)!(authorizedEvent, {
+        fullscreen: true,
+      }),
+    ).toEqual({ fullscreen: true });
+    expect(onSetFullscreenSpy).toHaveBeenCalledWith(true);
+    await expect(
+      handlers.get(DASHBOARD_IPC_CHANNELS.WINDOW_SET_FULLSCREEN)!(authorizedEvent, {
+        fullscreen: true,
+        extra: 1,
+      }),
+    ).rejects.toThrow();
 
     disposable.dispose();
     expect(handlers.size).toBe(0);

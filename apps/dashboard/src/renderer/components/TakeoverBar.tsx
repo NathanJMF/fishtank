@@ -8,6 +8,26 @@ function normalizeDisplayUrl(url: string | undefined): string {
   return url;
 }
 
+function formatSessionState(state: SessionSummary['state']): string {
+  switch (state) {
+    case 'working':
+      return 'Working';
+    case 'keeper_fill':
+      return 'Keeper Fill';
+    case 'needs_human':
+      return 'Needs Human';
+    case 'human_control':
+      return 'Human Control';
+    case 'paused':
+      return 'Paused';
+    case 'closed':
+      return 'Closed';
+    case 'idle':
+    default:
+      return 'Idle';
+  }
+}
+
 export interface BackgroundNeedsHumanItem {
   readonly nodeId: string;
   readonly nodeName: string;
@@ -15,15 +35,21 @@ export interface BackgroundNeedsHumanItem {
 }
 
 export interface TakeoverBarProps {
+  mode: 'watch' | 'takeover';
   nodeId: string;
   nodeName: string;
   session: SessionSummary;
+  privacyMasked?: boolean;
   pendingTlsCount: number;
   activityOpen: boolean;
+  isFullscreen: boolean;
   backgroundNeedsHuman: readonly BackgroundNeedsHumanItem[];
   urlInputRef?: React.RefObject<HTMLInputElement | null>;
   pendingNewTabFocusRef?: React.MutableRefObject<boolean>;
   prepareNewTabFocusRef?: React.MutableRefObject<(() => void) | null>;
+  onBackToGrid: () => void;
+  onTakeOver: () => void;
+  onToggleFullscreen: () => void;
   onBack: () => void;
   onForward: () => void;
   onReload: () => void;
@@ -36,15 +62,21 @@ export interface TakeoverBarProps {
 }
 
 export const TakeoverBar: React.FC<TakeoverBarProps> = ({
+  mode,
   nodeId,
   nodeName,
   session,
+  privacyMasked = false,
   pendingTlsCount,
   activityOpen,
+  isFullscreen,
   backgroundNeedsHuman,
   urlInputRef: externalUrlInputRef,
   pendingNewTabFocusRef,
   prepareNewTabFocusRef,
+  onBackToGrid,
+  onTakeOver,
+  onToggleFullscreen,
   onBack,
   onForward,
   onReload,
@@ -55,6 +87,7 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
   onPauseAndRelease,
   onHandback,
 }) => {
+  const isWatchMode = mode === 'watch';
   const localUrlInputRef = useRef<HTMLInputElement | null>(null);
   const urlInputRef = externalUrlInputRef ?? localUrlInputRef;
 
@@ -69,7 +102,7 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
   // Register synchronous helper so App.tsx can clear + focus the URL bar immediately
   // on '+' click or Ctrl/Cmd+T before the remote Fish node finishes creating the tab.
   useEffect(() => {
-    if (!prepareNewTabFocusRef) {
+    if (!prepareNewTabFocusRef || isWatchMode) {
       return;
     }
     prepareNewTabFocusRef.current = () => {
@@ -84,7 +117,7 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
     return () => {
       prepareNewTabFocusRef.current = null;
     };
-  }, [prepareNewTabFocusRef, urlInputRef]);
+  }, [prepareNewTabFocusRef, urlInputRef, isWatchMode]);
 
   // Sync URL bar when the active session or active tab changes.
   useEffect(() => {
@@ -99,6 +132,7 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
 
     // Preserve in-progress user typing when a newly requested about:blank tab becomes active.
     if (
+      !isWatchMode &&
       !sessionChanged &&
       pendingNewTabFocusRef?.current &&
       (!session.url || session.url === 'about:blank')
@@ -116,13 +150,20 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
     if (document.activeElement === urlInputRef.current) {
       urlInputRef.current?.blur();
     }
-  }, [session.sessionId, session.activeTabId, session.url, pendingNewTabFocusRef, urlInputRef]);
+  }, [
+    isWatchMode,
+    session.sessionId,
+    session.activeTabId,
+    session.url,
+    pendingNewTabFocusRef,
+    urlInputRef,
+  ]);
 
   useEffect(() => {
-    if (!urlFocused) {
+    if (!urlFocused || isWatchMode) {
       setUrlDraft(normalizeDisplayUrl(session.url));
     }
-  }, [session.url, urlFocused]);
+  }, [session.url, urlFocused, isWatchMode]);
 
   useEffect(() => {
     if (backgroundNeedsHuman.length === 0) {
@@ -132,6 +173,9 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
 
   const handleUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isWatchMode) {
+      return;
+    }
     const trimmed = urlDraft.trim();
     if (!trimmed) {
       return;
@@ -156,43 +200,84 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
   const blockedCount = session.adblockBlockedCount ?? 0;
 
   return (
-    <header className="ft-takeover-bar" data-testid="takeover-bar">
+    <header
+      className={`ft-takeover-bar ${isWatchMode ? 'is-watch-mode' : 'is-takeover-mode'}`}
+      data-testid="takeover-bar"
+      data-mode={mode}
+    >
       <div className="ft-takeover-nav">
         <button
           type="button"
-          className="ft-icon-btn"
-          aria-label="Back"
-          title="Back"
-          disabled={activeTab?.canGoBack === false}
-          onClick={onBack}
+          className="ft-btn ft-btn-sm"
+          data-testid="back-to-grid-btn"
+          title={isWatchMode ? 'Back to Grid (Esc)' : 'Release takeover and return to Grid'}
+          onClick={onBackToGrid}
         >
-          ←
+          ← Grid
         </button>
-        <button
-          type="button"
-          className="ft-icon-btn"
-          aria-label="Forward"
-          title="Forward"
-          disabled={activeTab?.canGoForward === false}
-          onClick={onForward}
-        >
-          →
-        </button>
-        <button
-          type="button"
-          className="ft-icon-btn"
-          aria-label="Reload"
-          title="Reload"
-          onClick={onReload}
-        >
-          ↻
-        </button>
+
+        {!isWatchMode && (
+          <>
+            <button
+              type="button"
+              className="ft-icon-btn"
+              aria-label="Back"
+              title="Back"
+              disabled={activeTab?.canGoBack === false}
+              onClick={onBack}
+            >
+              ←
+            </button>
+            <button
+              type="button"
+              className="ft-icon-btn"
+              aria-label="Forward"
+              title="Forward"
+              disabled={activeTab?.canGoForward === false}
+              onClick={onForward}
+            >
+              →
+            </button>
+            <button
+              type="button"
+              className="ft-icon-btn"
+              aria-label="Reload"
+              title="Reload"
+              onClick={onReload}
+            >
+              ↻
+            </button>
+          </>
+        )}
 
         <span className="ft-mini-chip ft-mini-chip-node" title={`Node ID: ${nodeId}`}>
           {nodeName}
         </span>
 
-        <span className={`ft-badge ft-badge-${session.state}`}>{session.state}</span>
+        {isWatchMode ? (
+          <>
+            <span
+              className="ft-badge ft-badge-watching"
+              data-testid="focused-mode-badge"
+              title="Read-only observe mode — agent runs uninterrupted"
+            >
+              Watching
+            </span>
+            <span
+              className={`ft-badge ft-badge-${session.state}`}
+              data-testid="focused-session-state"
+            >
+              {formatSessionState(session.state)}
+            </span>
+          </>
+        ) : (
+          <span
+            className={`ft-badge ft-badge-${session.state}`}
+            data-testid="focused-mode-badge"
+          >
+            {formatSessionState(session.state)}
+          </span>
+        )}
 
         {blockedCount > 0 && (
           <span
@@ -205,23 +290,34 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
       </div>
 
       <form className="ft-takeover-url-form" onSubmit={handleUrlSubmit}>
-        <input
-          ref={urlInputRef}
-          type="text"
-          className="ft-takeover-url-input"
-          aria-label="Takeover URL bar"
-          placeholder="Enter URL…"
-          data-testid="takeover-url-input"
-          value={urlDraft}
-          onFocus={() => setUrlFocused(true)}
-          onBlur={() => {
-            setUrlFocused(false);
-            if (pendingNewTabFocusRef) {
-              pendingNewTabFocusRef.current = false;
-            }
-          }}
-          onChange={(e) => setUrlDraft(e.target.value)}
-        />
+        {isWatchMode ? (
+          <input
+            type="text"
+            readOnly
+            className="ft-takeover-url-input is-readonly"
+            aria-label="Watched session URL (read-only)"
+            data-testid="watch-url-input"
+            value={session.url || 'about:blank'}
+          />
+        ) : (
+          <input
+            ref={urlInputRef}
+            type="text"
+            className="ft-takeover-url-input"
+            aria-label="Takeover URL bar"
+            placeholder="Enter URL…"
+            data-testid="takeover-url-input"
+            value={urlDraft}
+            onFocus={() => setUrlFocused(true)}
+            onBlur={() => {
+              setUrlFocused(false);
+              if (pendingNewTabFocusRef) {
+                pendingNewTabFocusRef.current = false;
+              }
+            }}
+            onChange={(e) => setUrlDraft(e.target.value)}
+          />
+        )}
       </form>
 
       <div className="ft-takeover-actions">
@@ -267,7 +363,7 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
                         {item.session.needsHumanMessage ? ` — ${item.session.needsHumanMessage}` : ''}
                       </div>
                     </div>
-                    <span>Switch →</span>
+                    <span>{isWatchMode ? 'Watch →' : 'Switch →'}</span>
                   </button>
                 ))}
               </div>
@@ -275,19 +371,26 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
           </div>
         )}
 
-        <input
-          type="text"
-          className="ft-takeover-note-input"
-          aria-label="Optional handback note for agent"
-          placeholder="Optional note for agent…"
-          maxLength={1000}
-          data-testid="takeover-human-note"
-          value={humanNote}
-          onChange={(e) => setHumanNote(e.target.value)}
-        />
+        {!isWatchMode && (
+          <input
+            type="text"
+            className="ft-takeover-note-input"
+            aria-label="Optional handback note for agent"
+            placeholder="Optional note for agent…"
+            maxLength={1000}
+            data-testid="takeover-human-note"
+            value={humanNote}
+            onChange={(e) => setHumanNote(e.target.value)}
+          />
+        )}
 
         {pendingTlsCount > 0 && (
-          <button type="button" className="ft-btn ft-btn-alert" onClick={onOpenTlsPins}>
+          <button
+            type="button"
+            className="ft-btn ft-btn-alert"
+            data-testid="focused-tls-btn"
+            onClick={onOpenTlsPins}
+          >
             TLS ({pendingTlsCount})
           </button>
         )}
@@ -296,6 +399,7 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
           type="button"
           className={`ft-btn ${activityOpen ? 'ft-btn-active' : ''}`}
           aria-pressed={activityOpen}
+          data-testid="focused-activity-btn"
           onClick={onToggleActivity}
         >
           Activity
@@ -303,27 +407,57 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
 
         <button
           type="button"
-          className="ft-btn ft-btn-amber"
-          data-testid="takeover-pause-release-btn"
-          onClick={() => {
-            onPauseAndRelease(trimmedNote);
-            setHumanNote('');
-          }}
+          className={`ft-btn ${isFullscreen ? 'ft-btn-active' : ''}`}
+          aria-pressed={isFullscreen}
+          data-testid="toggle-fullscreen-btn"
+          title="Toggle Full Screen (F11)"
+          onClick={onToggleFullscreen}
         >
-          Pause &amp; Release
+          {isFullscreen ? 'Exit Full Screen' : 'Full Screen'}
         </button>
 
-        <button
-          type="button"
-          className="ft-btn ft-btn-emerald"
-          data-testid="takeover-handback-btn"
-          onClick={() => {
-            onHandback(trimmedNote);
-            setHumanNote('');
-          }}
-        >
-          Hand Back
-        </button>
+        {isWatchMode ? (
+          <button
+            type="button"
+            className="ft-btn ft-btn-primary"
+            disabled={privacyMasked}
+            data-testid="watch-takeover-btn"
+            title={
+              privacyMasked
+                ? 'Take Over disabled while Keeper Privacy Shield is active'
+                : 'Acquire interactive control of this browser session'
+            }
+            onClick={onTakeOver}
+          >
+            Take Over
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="ft-btn ft-btn-amber"
+              data-testid="takeover-pause-release-btn"
+              onClick={() => {
+                onPauseAndRelease(trimmedNote);
+                setHumanNote('');
+              }}
+            >
+              Pause &amp; Release
+            </button>
+
+            <button
+              type="button"
+              className="ft-btn ft-btn-emerald"
+              data-testid="takeover-handback-btn"
+              onClick={() => {
+                onHandback(trimmedNote);
+                setHumanNote('');
+              }}
+            >
+              Hand Back
+            </button>
+          </>
+        )}
       </div>
     </header>
   );

@@ -20,6 +20,8 @@ export interface LetterboxMetrics {
 export interface TakeoverCanvasProps {
   nodeId: string;
   sessionId: string;
+  mode?: 'watch' | 'takeover';
+  privacyMasked?: boolean;
   viewport: Viewport;
   cursor: string;
   supportsTabs?: boolean;
@@ -183,6 +185,8 @@ interface HeldKeyRecord {
 export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   nodeId,
   sessionId,
+  mode = 'takeover',
+  privacyMasked = false,
   viewport,
   cursor,
   supportsTabs = false,
@@ -196,6 +200,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   onDismissSelect,
   onDismissFileChooser,
 }) => {
+  const isWatchMode = mode === 'watch';
   const shellRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -204,6 +209,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     height: viewport.height,
   });
   const [frameViewport, setFrameViewport] = useState<Viewport>(viewport);
+  const [hasFrame, setHasFrame] = useState(false);
   const [multiSelectedValues, setMultiSelectedValues] = useState<string[]>([]);
 
   const heldKeysRef = useRef<Map<string, HeldKeyRecord>>(new Map());
@@ -255,8 +261,9 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     return () => window.removeEventListener('resize', updateSize);
   }, []);
 
-  // Bind imperative takeover canvas to FrameBus.
+  // Bind imperative takeover/watch canvas to FrameBus.
   useEffect(() => {
+    setHasFrame(false);
     const canvas = canvasRef.current;
     if (!canvas) {
       return;
@@ -265,6 +272,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     return frameBus.subscribe(tileKey, {
       canvas,
       onFrameRendered: (frame) => {
+        setHasFrame(true);
         if (frame.width > 0 && frame.height > 0) {
           setFrameViewport((prev) =>
             prev.width === frame.width && prev.height === frame.height
@@ -276,15 +284,47 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     });
   }, [frameBus, tileKey]);
 
-  // Focus shell on mount so keyboard and paste work immediately.
+  // Clear cached frame immediately when entering privacy shield.
   useEffect(() => {
-    shellRef.current?.focus();
-  }, [tileKey]);
+    if (privacyMasked) {
+      setHasFrame(false);
+      frameBus.clearSession(tileKey);
+    }
+  }, [frameBus, privacyMasked, tileKey]);
+
+  // Focus shell on mount / entering takeover mode so keyboard and paste work immediately.
+  useEffect(() => {
+    if (!isWatchMode) {
+      shellRef.current?.focus();
+    }
+  }, [tileKey, isWatchMode]);
+
+  // Drop any queued coalesced input or held state immediately upon switching to read-only Watch mode.
+  useEffect(() => {
+    if (!isWatchMode) {
+      return;
+    }
+    if (coalesceTimerRef.current !== null) {
+      clearTimeout(coalesceTimerRef.current);
+      coalesceTimerRef.current = null;
+    }
+    pendingMoveRef.current = null;
+    pendingWheelRef.current = null;
+    heldButtonsRef.current.clear();
+    heldKeysRef.current.clear();
+    suppressedKeysRef.current.clear();
+    isComposingRef.current = false;
+  }, [isWatchMode]);
 
   const flushContinuousEvents = useCallback(() => {
     if (coalesceTimerRef.current !== null) {
       clearTimeout(coalesceTimerRef.current);
       coalesceTimerRef.current = null;
+    }
+    if (isWatchMode) {
+      pendingMoveRef.current = null;
+      pendingWheelRef.current = null;
+      return;
     }
     const move = pendingMoveRef.current;
     if (move) {
@@ -296,20 +336,27 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
       pendingWheelRef.current = null;
       onMouseInput(wheel);
     }
-  }, [onMouseInput]);
+  }, [isWatchMode, onMouseInput]);
 
   const scheduleContinuousFlush = useCallback(() => {
-    if (coalesceTimerRef.current !== null) {
+    if (isWatchMode || coalesceTimerRef.current !== null) {
       return;
     }
     coalesceTimerRef.current = setTimeout(() => {
       coalesceTimerRef.current = null;
       flushContinuousEvents();
     }, MOUSE_COALESCE_INTERVAL_MS);
-  }, [flushContinuousEvents]);
+  }, [isWatchMode, flushContinuousEvents]);
 
   const releaseAllHeldInputs = useCallback(() => {
     flushContinuousEvents();
+
+    if (isWatchMode) {
+      heldButtonsRef.current.clear();
+      heldKeysRef.current.clear();
+      suppressedKeysRef.current.clear();
+      return;
+    }
 
     const pt = lastRemotePointRef.current;
     for (const button of heldButtonsRef.current) {
@@ -338,7 +385,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     }
     heldKeysRef.current.clear();
     suppressedKeysRef.current.clear();
-  }, [flushContinuousEvents, onKeyInput, onMouseInput]);
+  }, [flushContinuousEvents, isWatchMode, onKeyInput, onMouseInput]);
 
   useEffect(() => {
     return () => {
@@ -375,6 +422,9 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   );
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (isWatchMode) {
+      return;
+    }
     e.preventDefault();
     shellRef.current?.focus();
     flushContinuousEvents();
@@ -397,6 +447,9 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   };
 
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (isWatchMode) {
+      return;
+    }
     e.preventDefault();
     flushContinuousEvents();
 
@@ -416,6 +469,9 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (isWatchMode) {
+      return;
+    }
     const pt = mapPointer(e.clientX, e.clientY);
     pendingMoveRef.current = {
       action: 'mouseMoved',
@@ -428,6 +484,9 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (isWatchMode) {
+      return;
+    }
     e.preventDefault();
     const pt = mapPointer(e.clientX, e.clientY);
     const norm = normalizeWheelDelta(e.deltaX, e.deltaY, e.deltaMode, frameViewport.height);
@@ -445,15 +504,23 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isWatchMode) {
+      return;
+    }
     if (selectOpened && e.key === 'Escape') {
       e.preventDefault();
       onDismissSelect();
       return;
     }
 
-    // Block headless-unsafe OS dialog shortcuts locally (Ctrl/Cmd + S / P / O).
+    // Block headless-unsafe OS dialog shortcuts locally (Ctrl/Cmd + S / P / O) and local F11 fullscreen.
     const lowerKey = e.key.toLowerCase();
     const keyId = e.code || e.key;
+    if (e.key === 'F11') {
+      e.preventDefault();
+      suppressedKeysRef.current.add(keyId);
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && (lowerKey === 's' || lowerKey === 'p' || lowerKey === 'o')) {
       e.preventDefault();
       suppressedKeysRef.current.add(keyId);
@@ -511,6 +578,9 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   };
 
   const handleKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isWatchMode) {
+      return;
+    }
     if (isComposingRef.current || e.nativeEvent.isComposing) {
       return;
     }
@@ -522,11 +592,11 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
       return;
     }
 
-    // Also suppress orphan keyUp for tab shortcut keys whose keyDown was intercepted at window capture.
+    // Also suppress orphan keyUp for local F11 or tab shortcut keys whose keyDown was intercepted at window capture.
     if (
-      supportsTabs &&
       !heldKeysRef.current.has(keyId) &&
-      (lowerKey === 't' || lowerKey === 'w' || e.key === 'Tab')
+      (e.key === 'F11' ||
+        (supportsTabs && (lowerKey === 't' || lowerKey === 'w' || e.key === 'Tab')))
     ) {
       e.preventDefault();
       return;
@@ -548,10 +618,16 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   };
 
   const handleCompositionStart = () => {
+    if (isWatchMode) {
+      return;
+    }
     isComposingRef.current = true;
   };
 
   const handleCompositionEnd = (e: React.CompositionEvent<HTMLDivElement>) => {
+    if (isWatchMode) {
+      return;
+    }
     isComposingRef.current = false;
     if (e.data && e.data.length > 0) {
       onInsertText(e.data);
@@ -559,6 +635,9 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (isWatchMode) {
+      return;
+    }
     e.preventDefault();
     const text = e.clipboardData?.getData('text/plain');
     if (text && text.length > 0) {
@@ -587,12 +666,18 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   return (
     <div
       ref={shellRef}
-      className="ft-takeover-canvas-shell"
-      tabIndex={0}
-      role="application"
-      aria-label={`Interactive remote takeover canvas for ${sessionId}`}
+      className={`ft-takeover-canvas-shell ${isWatchMode ? 'is-watch-mode' : ''}`}
+      tabIndex={isWatchMode ? -1 : 0}
+      role={isWatchMode ? 'region' : 'application'}
+      aria-readonly={isWatchMode ? 'true' : undefined}
+      aria-label={
+        isWatchMode
+          ? `Read-only live watch canvas for ${sessionId}`
+          : `Interactive remote takeover canvas for ${sessionId}`
+      }
       data-testid="takeover-canvas-shell"
-      style={{ cursor: mapRemoteCursorToCss(cursor) }}
+      data-mode={mode}
+      style={{ cursor: isWatchMode ? 'default' : mapRemoteCursorToCss(cursor) }}
       onKeyDown={handleKeyDown}
       onKeyUp={handleKeyUp}
       onCompositionStart={handleCompositionStart}
@@ -619,7 +704,22 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
         onWheel={handleWheel}
       />
 
-      {selectOpened && selectPopoverStyle && (
+      {!hasFrame && !privacyMasked && (
+        <div className="ft-tile-placeholder" data-testid="focused-awaiting-frame">
+          <span>Awaiting live frame…</span>
+        </div>
+      )}
+
+      {privacyMasked && (
+        <div className="ft-privacy-veil" data-testid="focused-privacy-shield">
+          <strong>Privacy Shield Active</strong>
+          <span style={{ fontSize: '12px', color: '#d8b4fe' }}>
+            Keeper zero-leak credential injection in progress
+          </span>
+        </div>
+      )}
+
+      {!isWatchMode && selectOpened && selectPopoverStyle && (
         <div
           className="ft-select-popover"
           style={selectPopoverStyle}
@@ -679,7 +779,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
         </div>
       )}
 
-      {fileChooserOpened && (
+      {!isWatchMode && fileChooserOpened && (
         <div
           className="ft-toast-banner"
           role="status"

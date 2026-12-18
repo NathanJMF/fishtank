@@ -199,6 +199,7 @@ function createMockBridge(initialSnapshot: GlobalViewSnapshot) {
     cancelAuth401: vi.fn(async () => ({ ok: true })),
     setViewState: vi.fn(async () => ({ ok: true })),
     requestFramePort: vi.fn(async () => ({ ok: true })),
+    setFullscreen: vi.fn(async (fullscreen: boolean) => ({ fullscreen })),
     onStateChange: (cb) => {
       stateCb = cb;
       return () => {
@@ -987,6 +988,506 @@ describe('Dashboard UI Components (SessionGrid, SessionTile, NodeBar, TakeoverCa
     // Back/Forward remain enabled when activeTab is undefined on legacy nodes!
     expect((screen.getByLabelText('Back') as HTMLButtonElement).disabled).toBe(false);
     expect((screen.getByLabelText('Forward') as HTMLButtonElement).disabled).toBe(false);
+
+    frameBus.dispose();
+  });
+
+  it('opens Full-Screen Read-Only Watch Mode on tile click (zero acquireTakeover, zero forwarded input/shortcuts), upgrades stream tier, supports explicit Take Over -> Hand Back staying in Watch Mode, Back to Grid / Escape, and TLS banner', async () => {
+    const tab1 = makeTab({
+      tabId: 'tab_1',
+      index: 0,
+      title: 'Agent Research',
+      url: 'https://docs.example.com/guide',
+      active: true,
+      loading: false,
+    });
+    const tab2 = makeTab({
+      tabId: 'tab_2',
+      index: 1,
+      title: 'Status Page',
+      url: 'https://status.example.com/',
+      active: false,
+      loading: true,
+    });
+
+    const pendingTlsApproval: PendingTlsApproval = {
+      approvalId: 'appr-watch-1',
+      sessionId: 'sess-watch',
+      origin: 'https://192.0.2.50:8443',
+      url: 'https://192.0.2.50:8443/admin',
+      resolvedPrivateIp: '192.0.2.50',
+      leafSha256: 'f'.repeat(64),
+      subject: 'CN=lan-device.example.local',
+      issuer: 'CN=lan-device.example.local',
+      validFrom: '2026-01-01T00:00:00Z',
+      validTo: '2027-01-01T00:00:00Z',
+      errorCode: -202,
+      errorDescription: 'ERR_CERT_AUTHORITY_INVALID',
+      isSelfSigned: true,
+      sanList: ['IP:192.0.2.50'],
+      requestedAt: '2026-01-01T00:00:00Z',
+    };
+
+    const makeWatchNode = (
+      sessionOverrides: Partial<SessionSummary> = {},
+      nodeOverrides: Partial<NodeStateSnapshot> = {},
+    ) =>
+      makeNode({
+        nodeId: 'node-v030',
+        name: 'Node v0.3.1',
+        nodeInfo: {
+          ...makeNode().nodeInfo!,
+          nodeId: 'node-v030',
+          fishVersion: '0.3.0',
+          protocolMinor: 1,
+          capabilities: ['binary_frames_v1', 'select_popover_v1', 'tabs.v1'],
+        },
+        sessions: [
+          makeSession({
+            sessionId: 'sess-watch',
+            title: tab1.title,
+            url: tab1.url,
+            state: 'working',
+            activeTabId: 'tab_1',
+            tabs: [tab1, tab2],
+            ...sessionOverrides,
+          }),
+        ],
+        ...nodeOverrides,
+      });
+
+    const initialSnapshot: GlobalViewSnapshot = {
+      nodes: [makeWatchNode()],
+      activity: [],
+      activeTakeover: null,
+      updatedAt: '2026-01-01T00:01:00.000Z',
+    };
+
+    const { bridge, emitState } = createMockBridge(initialSnapshot);
+    const frameBus = new FrameBus({ autoListenWindow: false });
+
+    render(<App bridge={bridge} frameBus={frameBus} />);
+
+    // 1. Clicking Pin on a tile stops propagation and does NOT open Watch Mode.
+    fireEvent.click(await screen.findByTestId('tile-pin-node-v030:sess-watch'));
+    expect(screen.queryByTestId('takeover-bar')).toBeNull();
+    expect(screen.getByTestId('session-grid')).not.toBeNull();
+
+    // 2. Clicking the tile viewport opens Full-Screen Read-Only Watch Mode WITHOUT calling acquireTakeover!
+    fireEvent.click(screen.getByTestId('tile-viewport-node-v030:sess-watch'));
+
+    const bar = await screen.findByTestId('takeover-bar');
+    expect(bar.getAttribute('data-mode')).toBe('watch');
+    expect(bridge.acquireTakeover).not.toHaveBeenCalled();
+
+    // Stream subscription upgrades to focusedWatchKey (crisp full-res tier) with zero activeTakeoverKey.
+    await waitFor(() => {
+      expect(bridge.setViewState).toHaveBeenLastCalledWith({
+        activeTakeoverKey: null,
+        focusedWatchKey: 'node-v030:sess-watch',
+        visibleTileKeys: [],
+        watchedTileKeys: [],
+      });
+    });
+
+    // Clear Watching + live agent state badges + read-only URL bar + read-only tab strip.
+    expect(screen.getByTestId('focused-mode-badge').textContent).toBe('Watching');
+    expect(screen.getByTestId('focused-session-state').textContent).toBe('Working');
+    const watchUrlInput = screen.getByTestId('watch-url-input') as HTMLInputElement;
+    expect(watchUrlInput.readOnly).toBe(true);
+    expect(watchUrlInput.value).toBe('https://docs.example.com/guide');
+
+    // Read-only tab strip shows both tabs & active state, hides close '×' and '+' buttons, and ignores clicks!
+    const tabStrip = screen.getByTestId('takeover-tab-strip');
+    expect(tabStrip.getAttribute('data-readonly')).toBe('true');
+    expect(screen.getByTestId('tab-strip-readonly-badge').textContent).toBe('Read-Only');
+    expect(screen.queryByTestId('takeover-tab-new')).toBeNull();
+    expect(screen.queryByTestId('takeover-tab-close-tab_1')).toBeNull();
+    expect(screen.getByTestId('takeover-tab-tab_1').getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByTestId('takeover-tab-tab_2').getAttribute('aria-selected')).toBe('false');
+
+    fireEvent.click(screen.getByTestId('takeover-tab-tab_2'));
+    fireEvent.keyDown(screen.getByTestId('takeover-tab-tab_2'), { key: 'Enter' });
+    expect(bridge.tabSwitch).not.toHaveBeenCalled();
+    expect(bridge.tabClose).not.toHaveBeenCalled();
+    expect(bridge.tabNew).not.toHaveBeenCalled();
+
+    // 3. Strictly block ALL mouse, wheel, keyboard, paste, and tab-mutating shortcuts in Watch Mode!
+    const canvasShell = screen.getByTestId('takeover-canvas-shell');
+    const canvas = screen.getByTestId('takeover-canvas');
+    expect(canvasShell.getAttribute('data-mode')).toBe('watch');
+    expect(canvasShell.getAttribute('aria-readonly')).toBe('true');
+
+    fireEvent.mouseDown(canvas, { clientX: 100, clientY: 120, button: 0 });
+    fireEvent.mouseMove(canvas, { clientX: 150, clientY: 160 });
+    fireEvent.mouseUp(canvas, { clientX: 150, clientY: 160, button: 0 });
+    fireEvent.wheel(canvas, { clientX: 150, clientY: 160, deltaY: 120 });
+    fireEvent.keyDown(canvasShell, { key: 'a', code: 'KeyA' });
+    fireEvent.keyUp(canvasShell, { key: 'a', code: 'KeyA' });
+    fireEvent.paste(canvasShell, { clipboardData: { getData: () => 'should-not-forward' } });
+    fireEvent.keyDown(window, { key: 't', code: 'KeyT', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'w', code: 'KeyW', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'Tab', code: 'Tab', ctrlKey: true });
+
+    expect(bridge.sendInputMouse).not.toHaveBeenCalled();
+    expect(bridge.sendInputKey).not.toHaveBeenCalled();
+    expect(bridge.sendInputInsertText).not.toHaveBeenCalled();
+    expect(bridge.sendInputNavigate).not.toHaveBeenCalled();
+    expect(bridge.tabNew).not.toHaveBeenCalled();
+    expect(bridge.tabClose).not.toHaveBeenCalled();
+    expect(bridge.tabSwitch).not.toHaveBeenCalled();
+
+    // 4. Full Screen toggle works in Watch Mode via button & F11!
+    fireEvent.click(screen.getByTestId('toggle-fullscreen-btn'));
+    await waitFor(() => {
+      expect(bridge.setFullscreen).toHaveBeenCalledWith(true);
+      expect(screen.getByTestId('toggle-fullscreen-btn').textContent).toBe('Exit Full Screen');
+    });
+    fireEvent.keyDown(window, { key: 'F11', code: 'F11' });
+    await waitFor(() => {
+      expect(bridge.setFullscreen).toHaveBeenCalledWith(false);
+      expect(screen.getByTestId('toggle-fullscreen-btn').textContent).toBe('Full Screen');
+    });
+
+    // 5. Pending TLS approval banner surfaces live while watching -> Approve & Deny work directly!
+    act(() => {
+      emitState({
+        ...initialSnapshot,
+        nodes: [makeWatchNode({}, { pendingTls: [pendingTlsApproval] })],
+        updatedAt: '2026-01-01T00:01:05.000Z',
+      });
+    });
+
+    const tlsBanner = await screen.findByTestId('watch-tls-banner');
+    expect(tlsBanner.textContent).toContain('https://192.0.2.50:8443');
+    fireEvent.click(screen.getByTestId('watch-tls-approve-btn'));
+    expect(bridge.decideTls).toHaveBeenCalledWith('node-v030', {
+      approvalId: 'appr-watch-1',
+      approved: true,
+      scope: 'session',
+    });
+
+    // Clear pending TLS after approval.
+    act(() => {
+      emitState({
+        ...initialSnapshot,
+        nodes: [makeWatchNode({}, { pendingTls: [] })],
+        updatedAt: '2026-01-01T00:01:08.000Z',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('watch-tls-banner')).toBeNull();
+    });
+
+    // 6. Explicit Take Over button acquires lease and unlocks full interactive controls!
+    fireEvent.click(screen.getByTestId('watch-takeover-btn'));
+    expect(bridge.acquireTakeover).toHaveBeenCalledWith('node-v030', 'sess-watch');
+
+    act(() => {
+      emitState({
+        nodes: [makeWatchNode({ state: 'human_control' })],
+        activity: [],
+        activeTakeover: {
+          nodeId: 'node-v030',
+          sessionId: 'sess-watch',
+          leaseId: 'lease-watch-1',
+          takeoverId: 'tk-watch-1',
+          controlEpoch: 2,
+          leaseExpiresAt: '2026-01-01T00:10:00.000Z',
+          viewport: { width: 1280, height: 720 },
+        },
+        updatedAt: '2026-01-01T00:01:12.000Z',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('takeover-bar').getAttribute('data-mode')).toBe('takeover');
+    });
+    expect(screen.getByTestId('takeover-tab-strip').getAttribute('data-readonly')).toBe('false');
+    expect(screen.getByTestId('takeover-tab-new')).not.toBeNull();
+
+    // Interactive input now forwards cleanly in Take Over mode!
+    fireEvent.click(screen.getByTestId('takeover-tab-tab_2'));
+    expect(bridge.tabSwitch).toHaveBeenCalledWith('node-v030', 'sess-watch', 'tab_2');
+
+    // 7. Clicking Hand Back releases takeover lease AND stays in Full-Screen Watch Mode!
+    fireEvent.click(screen.getByTestId('takeover-handback-btn'));
+    expect(bridge.releaseTakeover).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      emitState({
+        nodes: [makeWatchNode({ state: 'working' })],
+        activity: [],
+        activeTakeover: null,
+        updatedAt: '2026-01-01T00:01:20.000Z',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('takeover-bar').getAttribute('data-mode')).toBe('watch');
+    });
+    expect(screen.queryByTestId('session-grid')).toBeNull();
+    expect(bridge.setViewState).toHaveBeenLastCalledWith({
+      activeTakeoverKey: null,
+      focusedWatchKey: 'node-v030:sess-watch',
+      visibleTileKeys: [],
+      watchedTileKeys: [],
+    });
+
+    // Input is strictly blocked again after Hand Back!
+    vi.mocked(bridge.sendInputMouse).mockClear();
+    fireEvent.mouseDown(screen.getByTestId('takeover-canvas'), { clientX: 50, clientY: 50 });
+    expect(bridge.sendInputMouse).not.toHaveBeenCalled();
+
+    // 8. Pressing Escape in Watch Mode returns to Global View grid & drops focusedWatchKey to null!
+    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+    expect(await screen.findByTestId('session-grid')).not.toBeNull();
+    await waitFor(() => {
+      expect(bridge.setViewState).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          activeTakeoverKey: null,
+          focusedWatchKey: null,
+        }),
+      );
+    });
+
+    // 9. Re-enter Take Over directly from tile secondary 'Take Over' button -> Back to Grid releases lease & returns to grid!
+    vi.mocked(bridge.acquireTakeover).mockClear();
+    vi.mocked(bridge.releaseTakeover).mockClear();
+    fireEvent.click(screen.getByTestId('tile-takeover-node-v030:sess-watch'));
+    expect(bridge.acquireTakeover).toHaveBeenCalledWith('node-v030', 'sess-watch');
+
+    act(() => {
+      emitState({
+        nodes: [makeWatchNode({ state: 'human_control' })],
+        activity: [],
+        activeTakeover: {
+          nodeId: 'node-v030',
+          sessionId: 'sess-watch',
+          leaseId: 'lease-watch-2',
+          takeoverId: 'tk-watch-2',
+          controlEpoch: 3,
+          leaseExpiresAt: '2026-01-01T00:12:00.000Z',
+          viewport: { width: 1280, height: 720 },
+        },
+        updatedAt: '2026-01-01T00:01:30.000Z',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('takeover-bar').getAttribute('data-mode')).toBe('takeover');
+    });
+
+    fireEvent.click(screen.getByTestId('back-to-grid-btn'));
+    expect(bridge.releaseTakeover).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      emitState({
+        nodes: [makeWatchNode({ state: 'idle' })],
+        activity: [],
+        activeTakeover: null,
+        updatedAt: '2026-01-01T00:01:35.000Z',
+      });
+    });
+
+    expect(await screen.findByTestId('session-grid')).not.toBeNull();
+
+    // 10. Privacy Shield in Watch Mode disables Take Over and renders full-screen shield.
+    fireEvent.click(screen.getByTestId('tile-viewport-node-v030:sess-watch'));
+    await screen.findByTestId('takeover-bar');
+    act(() => {
+      emitState({
+        nodes: [
+          makeWatchNode(
+            { state: 'keeper_fill' },
+            { privacyMaskedSessions: { 'sess-watch': { active: true, reason: 'keeper_fill' } } },
+          ),
+        ],
+        activity: [],
+        activeTakeover: null,
+        updatedAt: '2026-01-01T00:01:40.000Z',
+      });
+    });
+    expect(await screen.findByTestId('focused-privacy-shield')).not.toBeNull();
+    expect((screen.getByTestId('watch-takeover-btn') as HTMLButtonElement).disabled).toBe(true);
+
+    // 11. Closing the watched session cleanly exits Watch Mode back to Global View.
+    act(() => {
+      emitState({
+        nodes: [makeNode({ nodeId: 'node-v030', sessions: [] })],
+        activity: [],
+        activeTakeover: null,
+        updatedAt: '2026-01-01T00:01:45.000Z',
+      });
+    });
+    expect(await screen.findByTestId('empty-session-grid')).not.toBeNull();
+
+    frameBus.dispose();
+  });
+
+  it('handles F11 fullscreen in Take Over without forwarding key, Escape while watch URL is focused, prioritized TLS cert review, and stale in-flight acquireTakeover race release', async () => {
+    const otherNodeApproval: PendingTlsApproval = {
+      approvalId: 'appr-other-node',
+      sessionId: 'sess-other',
+      origin: 'https://192.0.2.10:8443',
+      url: 'https://192.0.2.10:8443/',
+      resolvedPrivateIp: '192.0.2.10',
+      leafSha256: '1'.repeat(64),
+      subject: 'CN=other.example.local',
+      issuer: 'CN=other.example.local',
+      validFrom: '2026-01-01T00:00:00Z',
+      validTo: '2027-01-01T00:00:00Z',
+      errorCode: -202,
+      errorDescription: 'ERR_CERT_AUTHORITY_INVALID',
+      isSelfSigned: true,
+      sanList: ['IP:192.0.2.10'],
+      requestedAt: '2026-01-01T00:00:00Z',
+    };
+    const watchedNodeApproval: PendingTlsApproval = {
+      approvalId: 'appr-watched-node',
+      sessionId: 'sess-target',
+      origin: 'https://192.0.2.99:8443',
+      url: 'https://192.0.2.99:8443/',
+      resolvedPrivateIp: '192.0.2.99',
+      leafSha256: '2'.repeat(64),
+      subject: 'CN=watched.example.local',
+      issuer: 'CN=watched.example.local',
+      validFrom: '2026-01-01T00:00:00Z',
+      validTo: '2027-01-01T00:00:00Z',
+      errorCode: -202,
+      errorDescription: 'ERR_CERT_AUTHORITY_INVALID',
+      isSelfSigned: true,
+      sanList: ['IP:192.0.2.99'],
+      requestedAt: '2026-01-01T00:00:01Z',
+    };
+
+    const initialSnapshot: GlobalViewSnapshot = {
+      nodes: [
+        makeNode({
+          nodeId: 'node-first',
+          name: 'First Node',
+          sessions: [makeSession({ sessionId: 'sess-other', title: 'Other Session' })],
+          pendingTls: [otherNodeApproval],
+        }),
+        makeNode({
+          nodeId: 'node-second',
+          name: 'Second Node',
+          sessions: [
+            makeSession({
+              sessionId: 'sess-target',
+              title: 'Watched Target',
+              url: 'https://192.0.2.99:8443/',
+            }),
+          ],
+          pendingTls: [watchedNodeApproval],
+        }),
+      ],
+      activity: [],
+      activeTakeover: null,
+      updatedAt: '2026-01-01T00:01:00.000Z',
+    };
+
+    const { bridge, emitState } = createMockBridge(initialSnapshot);
+    let resolveDeferredAcquire: ((val: {
+      nodeId: string;
+      sessionId: string;
+      leaseId: string;
+      takeoverId: string;
+      controlEpoch: number;
+      leaseExpiresAt: string;
+      viewport: { width: number; height: number };
+    }) => void) | null = null;
+    vi.mocked(bridge.acquireTakeover).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveDeferredAcquire = resolve;
+        }),
+    );
+
+    const frameBus = new FrameBus({ autoListenWindow: false });
+    render(<App bridge={bridge} frameBus={frameBus} />);
+
+    // 1. Open Watch Mode on node-second:sess-target -> Review Cert opens TlsPinDialog on watchedNodeApproval (NOT otherNodeApproval)!
+    fireEvent.click(await screen.findByTestId('tile-viewport-node-second:sess-target'));
+    expect(await screen.findByTestId('watch-tls-banner')).not.toBeNull();
+    fireEvent.click(screen.getByTestId('watch-tls-review-btn'));
+    const tlsDialog = await screen.findByTestId('tls-pin-dialog');
+    expect(tlsDialog.textContent).toContain('https://192.0.2.99:8443');
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+
+    // 2. Focusing read-only watch-url-input and pressing Escape still returns cleanly to Grid!
+    const watchUrl = screen.getByTestId('watch-url-input');
+    watchUrl.focus();
+    fireEvent.keyDown(watchUrl, { key: 'Escape', code: 'Escape' });
+    expect(await screen.findByTestId('session-grid')).not.toBeNull();
+
+    // 3. Stale in-flight acquireTakeover race: start Take Over in Watch Mode, click Back to Grid before resolve -> auto-releases lease!
+    fireEvent.click(screen.getByTestId('tile-viewport-node-second:sess-target'));
+    await screen.findByTestId('watch-takeover-btn');
+    fireEvent.click(screen.getByTestId('watch-takeover-btn'));
+    expect(bridge.acquireTakeover).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId('back-to-grid-btn'));
+    expect(await screen.findByTestId('session-grid')).not.toBeNull();
+
+    await act(async () => {
+      resolveDeferredAcquire?.({
+        nodeId: 'node-second',
+        sessionId: 'sess-target',
+        leaseId: 'lease-stale',
+        takeoverId: 'tk-stale',
+        controlEpoch: 2,
+        leaseExpiresAt: '2026-01-01T00:10:00.000Z',
+        viewport: { width: 1280, height: 720 },
+      });
+    });
+    expect(bridge.releaseTakeover).toHaveBeenCalledTimes(1);
+
+    // 4. F11 toggles Full Screen in Take Over mode and does NOT forward keyDown/keyUp to remote browser!
+    act(() => {
+      emitState({
+        ...initialSnapshot,
+        nodes: [
+          makeNode({
+            nodeId: 'node-second',
+            name: 'Second Node',
+            sessions: [
+              makeSession({
+                sessionId: 'sess-target',
+                title: 'Watched Target',
+                state: 'human_control',
+              }),
+            ],
+            pendingTls: [],
+          }),
+        ],
+        activeTakeover: {
+          nodeId: 'node-second',
+          sessionId: 'sess-target',
+          leaseId: 'lease-live',
+          takeoverId: 'tk-live',
+          controlEpoch: 3,
+          leaseExpiresAt: '2026-01-01T00:15:00.000Z',
+          viewport: { width: 1280, height: 720 },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('takeover-bar').getAttribute('data-mode')).toBe('takeover');
+    });
+
+    const canvasShell = screen.getByTestId('takeover-canvas-shell');
+    vi.mocked(bridge.setFullscreen!).mockClear();
+    vi.mocked(bridge.sendInputKey).mockClear();
+
+    fireEvent.keyDown(canvasShell, { key: 'F11', code: 'F11' });
+    fireEvent.keyUp(canvasShell, { key: 'F11', code: 'F11' });
+
+    await waitFor(() => {
+      expect(bridge.setFullscreen).toHaveBeenCalledWith(true);
+    });
+    expect(bridge.sendInputKey).not.toHaveBeenCalled();
 
     frameBus.dispose();
   });

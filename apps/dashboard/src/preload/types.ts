@@ -86,6 +86,7 @@ export interface ApproveDiscoveredNodeInput {
 
 export interface DashboardViewStateInput {
   activeTakeoverKey: string | null;
+  focusedWatchKey?: string | null;
   visibleTileKeys: string[];
   watchedTileKeys: string[];
 }
@@ -225,6 +226,7 @@ export interface FishtankDashboardBridgeApi {
 
   setViewState(view: DashboardViewStateInput): Promise<{ ok: boolean }>;
   requestFramePort(): Promise<{ ok: boolean }>;
+  setFullscreen?(fullscreen: boolean): Promise<{ fullscreen: boolean }>;
 
   onStateChange(callback: (snapshot: GlobalViewSnapshot) => void): Unsubscribe;
   onTakeoverCursor(callback: (event: TakeoverCursorEvent) => void): Unsubscribe;
@@ -232,6 +234,7 @@ export interface FishtankDashboardBridgeApi {
   onFileChooserOpened(callback: (event: TakeoverFileChooserOpenedEvent) => void): Unsubscribe;
   onTakeoverRevoked(callback: (event: TakeoverRevokedEvent) => void): Unsubscribe;
   onFocusSession(callback: (event: DashboardFocusSessionEvent) => void): Unsubscribe;
+  onFullscreenChange?(callback: (fullscreen: boolean) => void): Unsubscribe;
 }
 
 declare global {

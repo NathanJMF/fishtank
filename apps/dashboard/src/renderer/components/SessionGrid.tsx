@@ -28,6 +28,7 @@ export interface SessionGridProps {
   onChangeSearchQuery: (query: string) => void;
   onTogglePin: (tileKey: string) => void;
   onOpenSession: (nodeId: string) => void;
+  onWatch: (nodeId: string, sessionId: string) => void;
   onTakeover: (nodeId: string, sessionId: string) => void;
   onPause: (nodeId: string, sessionId: string) => void;
   onResume: (nodeId: string, sessionId: string) => void;
@@ -68,6 +69,7 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
   onChangeSearchQuery,
   onTogglePin,
   onOpenSession,
+  onWatch,
   onTakeover,
   onPause,
   onResume,
@@ -289,6 +291,7 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
                 pinned={pinnedKeys.has(tile.tileKey)}
                 frameBus={frameBus}
                 onTogglePin={onTogglePin}
+                onWatch={onWatch}
                 onTakeover={onTakeover}
                 onPause={onPause}
                 onResume={onResume}

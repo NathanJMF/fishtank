@@ -59,6 +59,7 @@ export const DASHBOARD_IPC_CHANNELS = {
   AUTH401_CANCEL: 'auth401:cancel',
   STREAM_SET_VIEW_STATE: 'stream:set-view-state',
   FRAME_PORT_REQUEST: 'frame-port:request',
+  WINDOW_SET_FULLSCREEN: 'window:set-fullscreen',
 } as const;
 
 export type DashboardIpcChannelName =
@@ -255,6 +256,7 @@ const NodeSessionPayloadSchema = z
 const ViewStatePayloadSchema = z
   .object({
     activeTakeoverKey: z.string().min(1).max(200).nullable(),
+    focusedWatchKey: z.string().min(1).max(200).nullable().optional().default(null),
     visibleTileKeys: z.array(z.string().min(1).max(200)).max(500),
     watchedTileKeys: z.array(z.string().min(1).max(200)).max(500),
   })
@@ -270,6 +272,7 @@ export interface RegisterDashboardIpcHandlersDeps {
   readonly isWindowVisible: () => boolean;
   readonly onRefreshNodes: () => Promise<{ warnings: string[] }>;
   readonly onRequestFramePort: () => boolean;
+  readonly onSetFullscreen?: (fullscreen: boolean) => boolean;
 }
 
 function buildAuthConfigFromInput(
@@ -319,6 +322,7 @@ export function registerDashboardIpcHandlers(
     isWindowVisible,
     onRefreshNodes,
     onRequestFramePort,
+    onSetFullscreen,
   } = deps;
 
   const registered: DashboardIpcChannelName[] = [];
@@ -834,6 +838,7 @@ export function registerDashboardIpcHandlers(
     hub.reconcileSubscriptions({
       dashboardWindowVisible: isWindowVisible(),
       activeTakeoverKey: parsed.activeTakeoverKey,
+      focusedWatchKey: parsed.focusedWatchKey ?? null,
       visibleTileKeys: parsed.visibleTileKeys,
       watchedTileKeys: parsed.watchedTileKeys,
     });
@@ -842,6 +847,17 @@ export function registerDashboardIpcHandlers(
 
   handle(DASHBOARD_IPC_CHANNELS.FRAME_PORT_REQUEST, () => {
     return { ok: onRequestFramePort() };
+  });
+
+  handle(DASHBOARD_IPC_CHANNELS.WINDOW_SET_FULLSCREEN, (_event, raw) => {
+    const parsed = z
+      .object({
+        fullscreen: z.boolean(),
+      })
+      .strict()
+      .parse(raw);
+    const nextState = onSetFullscreen ? onSetFullscreen(parsed.fullscreen) : parsed.fullscreen;
+    return { fullscreen: nextState };
   });
 
   return {

@@ -10,6 +10,7 @@ export interface SessionTileProps {
   pinned: boolean;
   frameBus: FrameBus;
   onTogglePin: (tileKey: string) => void;
+  onWatch: (nodeId: string, sessionId: string) => void;
   onTakeover: (nodeId: string, sessionId: string) => void;
   onPause: (nodeId: string, sessionId: string) => void;
   onResume: (nodeId: string, sessionId: string) => void;
@@ -45,6 +46,7 @@ export const SessionTile: React.FC<SessionTileProps> = ({
   pinned,
   frameBus,
   onTogglePin,
+  onWatch,
   onTakeover,
   onPause,
   onResume,
@@ -123,6 +125,7 @@ export const SessionTile: React.FC<SessionTileProps> = ({
       className={`ft-tile state-${session.state} ${pinned ? 'is-pinned' : ''}`}
       data-testid={`session-tile-${tileKey}`}
       data-tile-key={tileKey}
+      onClick={() => onWatch(nodeId, session.sessionId)}
     >
       <header className="ft-tile-header">
         <div className="ft-tile-meta">
@@ -151,16 +154,12 @@ export const SessionTile: React.FC<SessionTileProps> = ({
         className="ft-tile-viewport"
         role="button"
         tabIndex={0}
-        aria-label={`Take over ${session.title || session.sessionId} on ${nodeName}`}
-        onClick={() => {
-          if (!isMasked) {
-            onTakeover(nodeId, session.sessionId);
-          }
-        }}
+        aria-label={`Watch ${session.title || session.sessionId} on ${nodeName}`}
+        data-testid={`tile-viewport-${tileKey}`}
         onKeyDown={(e) => {
-          if ((e.key === 'Enter' || e.key === ' ') && !isMasked) {
+          if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            onTakeover(nodeId, session.sessionId);
+            onWatch(nodeId, session.sessionId);
           }
         }}
       >
@@ -244,14 +243,22 @@ export const SessionTile: React.FC<SessionTileProps> = ({
           )}
         </div>
 
-        <div className="ft-tile-actions">
+        <div
+          className="ft-tile-actions"
+          onClick={(e) => {
+            e.stopPropagation();
+          }}
+        >
           <button
             type="button"
             className={`ft-btn ft-btn-sm ${pinned ? 'ft-btn-active' : 'ft-btn-ghost'}`}
             aria-pressed={pinned}
             data-testid={`tile-pin-${tileKey}`}
             title={pinned ? 'Unpin tile' : 'Pin tile to top (promotes stream to watch tier)'}
-            onClick={() => onTogglePin(tileKey)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onTogglePin(tileKey);
+            }}
           >
             {pinned ? 'Pinned' : 'Pin'}
           </button>
@@ -262,7 +269,10 @@ export const SessionTile: React.FC<SessionTileProps> = ({
               className="ft-btn ft-btn-sm ft-btn-emerald"
               disabled={!canPauseOrResume}
               data-testid={`tile-resume-${tileKey}`}
-              onClick={() => onResume(nodeId, session.sessionId)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onResume(nodeId, session.sessionId);
+              }}
             >
               Resume
             </button>
@@ -272,7 +282,10 @@ export const SessionTile: React.FC<SessionTileProps> = ({
               className="ft-btn ft-btn-sm"
               disabled={!canPauseOrResume}
               data-testid={`tile-pause-${tileKey}`}
-              onClick={() => onPause(nodeId, session.sessionId)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onPause(nodeId, session.sessionId);
+              }}
             >
               Pause
             </button>
@@ -283,7 +296,10 @@ export const SessionTile: React.FC<SessionTileProps> = ({
             className="ft-btn ft-btn-sm ft-btn-primary"
             disabled={isMasked}
             data-testid={`tile-takeover-${tileKey}`}
-            onClick={() => onTakeover(nodeId, session.sessionId)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onTakeover(nodeId, session.sessionId);
+            }}
           >
             Take Over
           </button>
@@ -293,7 +309,10 @@ export const SessionTile: React.FC<SessionTileProps> = ({
             className="ft-btn ft-btn-sm ft-btn-danger"
             aria-label={`Close session ${session.sessionId}`}
             data-testid={`tile-close-${tileKey}`}
-            onClick={() => onClose(nodeId, session.sessionId)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onClose(nodeId, session.sessionId);
+            }}
           >
             Close
           </button>

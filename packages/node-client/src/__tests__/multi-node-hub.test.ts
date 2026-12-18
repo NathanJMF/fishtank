@@ -141,7 +141,44 @@ describe('MultiNodeHub', () => {
     expect(getSubscribeMessages(nodeA.server).length).toBe(countABefore);
     expect(getSubscribeMessages(nodeB.server).length).toBe(countBBefore);
 
-    // 2. Entering takeover: ONLY activeTakeoverKey gets 'takeover'; ALL other tiles on ALL nodes get 'none'
+    // 2. Entering Full-Screen Watch Mode (focusedWatchKey, NO takeover lease):
+    //    ONLY focusedWatchKey gets full-res 'takeover' tier; ALL other tiles across ALL nodes get 'none',
+    //    and ZERO takeover.acquire messages are sent!
+    hub.reconcileSubscriptions({
+      ...gridView,
+      focusedWatchKey: makeNodeSessionKey('node-a', 'sess_a1'),
+    });
+
+    await waitForCondition(() => {
+      const lastA = getSubscribeMessages(nodeA.server).at(-1);
+      const lastB = getSubscribeMessages(nodeB.server).at(-1);
+      return lastA?.sess_a1 === 'takeover' && lastA?.sess_a2 === 'none' && lastB?.sess_b1 === 'none';
+    });
+
+    expect(getSubscribeMessages(nodeA.server).at(-1)).toEqual({
+      sess_a1: 'takeover',
+      sess_a2: 'none',
+      sess_a3: 'none',
+    });
+    expect(getSubscribeMessages(nodeB.server).at(-1)).toEqual({
+      sess_b1: 'none',
+      sess_b2: 'none',
+    });
+    expect(nodeA.server.wsClientMessages.some((m) => m.type === 'takeover.acquire')).toBe(false);
+    expect(hub.getActiveTakeover()).toBeNull();
+
+    // Returning from Watch Mode to Grid drops focused session back to 'thumb' and resumes other tiles.
+    hub.reconcileSubscriptions({
+      ...gridView,
+      focusedWatchKey: null,
+    });
+    await waitForCondition(() => {
+      const lastA = getSubscribeMessages(nodeA.server).at(-1);
+      const lastB = getSubscribeMessages(nodeB.server).at(-1);
+      return lastA?.sess_a1 === 'thumb' && lastA?.sess_a2 === 'watch' && lastB?.sess_b1 === 'thumb';
+    });
+
+    // 3. Entering takeover: ONLY activeTakeoverKey gets 'takeover'; ALL other tiles on ALL nodes get 'none'
     hub.reconcileSubscriptions({
       ...gridView,
       activeTakeoverKey: makeNodeSessionKey('node-a', 'sess_a1'),

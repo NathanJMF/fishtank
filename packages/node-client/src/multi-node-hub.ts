@@ -77,6 +77,7 @@ export interface GlobalViewSnapshot {
 export interface SubscriptionViewState {
   readonly dashboardWindowVisible: boolean;
   readonly activeTakeoverKey: string | null;
+  readonly focusedWatchKey?: string | null;
   readonly visibleTileKeys: ReadonlySet<string> | readonly string[];
   readonly watchedTileKeys: ReadonlySet<string> | readonly string[];
 }
@@ -216,6 +217,7 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
   private currentViewState: SubscriptionViewState = {
     dashboardWindowVisible: true,
     activeTakeoverKey: null,
+    focusedWatchKey: null,
     visibleTileKeys: new Set<string>(),
     watchedTileKeys: new Set<string>(),
   };
@@ -490,6 +492,9 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
    * - `!dashboardWindowVisible` => all nodes immediately receive `'none'` / `{}`
    * - `activeTakeoverKey` set => ONLY that `(nodeId, sessionId)` receives `'takeover'`;
    *   ALL other tiles across ALL nodes receive `'none'`
+   * - `focusedWatchKey` set (Full-Screen Read-Only Watch Mode, zero lease acquired) =>
+   *   ONLY that `(nodeId, sessionId)` receives `'takeover'` (full 1440x1080 @ 30fps q75 clarity);
+   *   ALL other tiles across ALL nodes receive `'none'`
    * - Otherwise => `watchedTileKeys` get `'watch'`, `visibleTileKeys` get `'thumb'`,
    *   offscreen tiles get `'none'`.
    *
@@ -504,15 +509,17 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
       this.currentViewState = {
         dashboardWindowVisible: view.dashboardWindowVisible,
         activeTakeoverKey: view.activeTakeoverKey,
+        focusedWatchKey: view.focusedWatchKey ?? null,
         visibleTileKeys: toStringSet(view.visibleTileKeys),
         watchedTileKeys: toStringSet(view.watchedTileKeys),
       };
     }
 
-    const { dashboardWindowVisible, activeTakeoverKey } = this.currentViewState;
+    const { dashboardWindowVisible, activeTakeoverKey, focusedWatchKey } = this.currentViewState;
     const visibleSet = toStringSet(this.currentViewState.visibleTileKeys);
     const watchedSet = toStringSet(this.currentViewState.watchedTileKeys);
     const parsedTakeover = activeTakeoverKey ? parseNodeSessionKey(activeTakeoverKey) : null;
+    const parsedFocusedWatch = focusedWatchKey ? parseNodeSessionKey(focusedWatchKey) : null;
 
     const sentThisCall: Record<string, Record<string, StreamTier>> = {};
 
@@ -535,6 +542,7 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
           session.sessionId,
           dashboardWindowVisible,
           parsedTakeover,
+          parsedFocusedWatch,
           visibleSet,
           watchedSet,
         );
@@ -548,6 +556,14 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
         !(parsedTakeover.sessionId in desired)
       ) {
         desired[parsedTakeover.sessionId] = 'takeover';
+      } else if (
+        dashboardWindowVisible &&
+        !parsedTakeover &&
+        parsedFocusedWatch &&
+        parsedFocusedWatch.nodeId === record.nodeId &&
+        !(parsedFocusedWatch.sessionId in desired)
+      ) {
+        desired[parsedFocusedWatch.sessionId] = 'takeover';
       }
 
       // If any previously non-'none' session disappeared from sessions list (e.g. closed),
@@ -576,6 +592,9 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
     const parsedTakeover = view.activeTakeoverKey
       ? parseNodeSessionKey(view.activeTakeoverKey)
       : null;
+    const parsedFocusedWatch = view.focusedWatchKey
+      ? parseNodeSessionKey(view.focusedWatchKey)
+      : null;
 
     const result: Record<string, Record<string, StreamTier>> = {};
     for (const record of this.nodes.values()) {
@@ -589,6 +608,7 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
           session.sessionId,
           view.dashboardWindowVisible,
           parsedTakeover,
+          parsedFocusedWatch,
           visibleSet,
           watchedSet,
         );
@@ -600,6 +620,14 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
         !(parsedTakeover.sessionId in desired)
       ) {
         desired[parsedTakeover.sessionId] = 'takeover';
+      } else if (
+        view.dashboardWindowVisible &&
+        !parsedTakeover &&
+        parsedFocusedWatch &&
+        parsedFocusedWatch.nodeId === record.nodeId &&
+        !(parsedFocusedWatch.sessionId in desired)
+      ) {
+        desired[parsedFocusedWatch.sessionId] = 'takeover';
       }
       result[record.nodeId] = desired;
     }
@@ -620,6 +648,7 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
     sessionId: string,
     dashboardWindowVisible: boolean,
     parsedTakeover: { nodeId: string; sessionId: string } | null,
+    parsedFocusedWatch: { nodeId: string; sessionId: string } | null,
     visibleSet: ReadonlySet<string>,
     watchedSet: ReadonlySet<string>,
   ): StreamTier {
@@ -628,6 +657,11 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
     }
     if (parsedTakeover) {
       return parsedTakeover.nodeId === nodeId && parsedTakeover.sessionId === sessionId
+        ? 'takeover'
+        : 'none';
+    }
+    if (parsedFocusedWatch) {
+      return parsedFocusedWatch.nodeId === nodeId && parsedFocusedWatch.sessionId === sessionId
         ? 'takeover'
         : 'none';
     }

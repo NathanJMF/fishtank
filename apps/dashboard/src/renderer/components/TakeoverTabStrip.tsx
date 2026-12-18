@@ -4,6 +4,7 @@ import type { TabSummary } from '@fish/protocol';
 export interface TakeoverTabStripProps {
   tabs: readonly TabSummary[];
   activeTabId?: string;
+  readOnly?: boolean;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onNewTab: () => void;
@@ -29,13 +30,22 @@ export function getTabDisplayLabel(tab: Pick<TabSummary, 'title' | 'url'>): stri
 export const TakeoverTabStrip: React.FC<TakeoverTabStripProps> = ({
   tabs,
   activeTabId,
+  readOnly = false,
   onSelectTab,
   onCloseTab,
   onNewTab,
 }) => {
   return (
-    <div className="ft-tab-strip" data-testid="takeover-tab-strip">
-      <div className="ft-tab-list" role="tablist" aria-label="Browser tabs">
+    <div
+      className={`ft-tab-strip ${readOnly ? 'is-readonly' : ''}`}
+      data-testid="takeover-tab-strip"
+      data-readonly={readOnly ? 'true' : 'false'}
+    >
+      <div
+        className="ft-tab-list"
+        role="tablist"
+        aria-label={readOnly ? 'Browser tabs (read-only)' : 'Browser tabs'}
+      >
         {tabs.map((tab) => {
           const isActive =
             activeTabId !== undefined ? tab.tabId === activeTabId : Boolean(tab.active);
@@ -46,20 +56,25 @@ export const TakeoverTabStrip: React.FC<TakeoverTabStripProps> = ({
             <div
               key={tab.tabId}
               role="tab"
-              tabIndex={isActive ? 0 : -1}
+              tabIndex={readOnly ? -1 : isActive ? 0 : -1}
               aria-selected={isActive}
-              className={`ft-tab ${isActive ? 'is-active' : ''}`}
+              aria-disabled={readOnly ? 'true' : undefined}
+              className={`ft-tab ${isActive ? 'is-active' : ''} ${readOnly ? 'is-readonly' : ''}`}
               data-testid={`takeover-tab-${tab.tabId}`}
-              title={tooltip}
-              onClick={() => onSelectTab(tab.tabId)}
+              title={readOnly ? `${tooltip} (Read-only in Watch mode)` : tooltip}
+              onClick={() => {
+                if (!readOnly) {
+                  onSelectTab(tab.tabId);
+                }
+              }}
               onAuxClick={(e) => {
-                if (e.button === 1) {
+                if (!readOnly && e.button === 1) {
                   e.preventDefault();
                   onCloseTab(tab.tabId);
                 }
               }}
               onKeyDown={(e) => {
-                if (e.target !== e.currentTarget) {
+                if (readOnly || e.target !== e.currentTarget) {
                   return;
                 }
                 if (e.key === 'Enter' || e.key === ' ') {
@@ -76,37 +91,49 @@ export const TakeoverTabStrip: React.FC<TakeoverTabStripProps> = ({
                 />
               )}
               <span className="ft-tab-title">{label}</span>
-              <button
-                type="button"
-                className="ft-tab-close"
-                aria-label={`Close tab ${label}`}
-                title={`Close tab ${label}`}
-                data-testid={`takeover-tab-close-${tab.tabId}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onCloseTab(tab.tabId);
-                }}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                }}
-              >
-                ×
-              </button>
+              {!readOnly && (
+                <button
+                  type="button"
+                  className="ft-tab-close"
+                  aria-label={`Close tab ${label}`}
+                  title={`Close tab ${label}`}
+                  data-testid={`takeover-tab-close-${tab.tabId}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCloseTab(tab.tabId);
+                  }}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                  }}
+                >
+                  ×
+                </button>
+              )}
             </div>
           );
         })}
       </div>
 
-      <button
-        type="button"
-        className="ft-tab-add-btn"
-        aria-label="New Tab"
-        title="New Tab (Ctrl+T)"
-        data-testid="takeover-tab-new"
-        onClick={onNewTab}
-      >
-        +
-      </button>
+      {readOnly ? (
+        <span
+          className="ft-tab-readonly-pill"
+          data-testid="tab-strip-readonly-badge"
+          title="Click Take Over to switch, open, or close tabs"
+        >
+          Read-Only
+        </span>
+      ) : (
+        <button
+          type="button"
+          className="ft-tab-add-btn"
+          aria-label="New Tab"
+          title="New Tab (Ctrl+T)"
+          data-testid="takeover-tab-new"
+          onClick={onNewTab}
+        >
+          +
+        </button>
+      )}
     </div>
   );
 };

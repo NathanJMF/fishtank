@@ -65,6 +65,7 @@ const INVOKE_CHANNELS = {
   AUTH401_CANCEL: 'auth401:cancel',
   STREAM_SET_VIEW_STATE: 'stream:set-view-state',
   FRAME_PORT_REQUEST: 'frame-port:request',
+  WINDOW_SET_FULLSCREEN: 'window:set-fullscreen',
 } as const;
 
 const EVENT_CHANNELS = {
@@ -74,6 +75,7 @@ const EVENT_CHANNELS = {
   FILE_CHOOSER_OPENED: 'dashboard:file-chooser-opened',
   TAKEOVER_REVOKED: 'dashboard:takeover-revoked',
   FOCUS_SESSION: 'dashboard:focus-session',
+  FULLSCREEN_CHANGE: 'dashboard:fullscreen-change',
 } as const;
 
 function subscribe<T>(channel: string, callback: (payload: T) => void): Unsubscribe {
@@ -402,6 +404,12 @@ const dashboardBridge: FishtankDashboardBridgeApi = {
     return (await ipcRenderer.invoke(INVOKE_CHANNELS.FRAME_PORT_REQUEST)) as { ok: boolean };
   },
 
+  async setFullscreen(fullscreen: boolean): Promise<{ fullscreen: boolean }> {
+    return (await ipcRenderer.invoke(INVOKE_CHANNELS.WINDOW_SET_FULLSCREEN, {
+      fullscreen,
+    })) as { fullscreen: boolean };
+  },
+
   onStateChange(callback: (snapshot: GlobalViewSnapshot) => void): Unsubscribe {
     return subscribe<GlobalViewSnapshot>(EVENT_CHANNELS.STATE_CHANGE, callback);
   },
@@ -424,6 +432,10 @@ const dashboardBridge: FishtankDashboardBridgeApi = {
 
   onFocusSession(callback: (event: DashboardFocusSessionEvent) => void): Unsubscribe {
     return subscribe<DashboardFocusSessionEvent>(EVENT_CHANNELS.FOCUS_SESSION, callback);
+  },
+
+  onFullscreenChange(callback: (fullscreen: boolean) => void): Unsubscribe {
+    return subscribe<boolean>(EVENT_CHANNELS.FULLSCREEN_CHANGE, callback);
   },
 };
 

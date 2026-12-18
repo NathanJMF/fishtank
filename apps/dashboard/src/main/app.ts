@@ -74,6 +74,7 @@ let mainWindow: BrowserWindow | null = null;
 let ipcDisposable: { dispose(): void } | null = null;
 let discoveryPollTimer: ReturnType<typeof setInterval> | null = null;
 let dashboardWindowVisible = true;
+let lastFocusedWatchKey: string | null = null;
 let lastVisibleTileKeys: string[] = [];
 let lastWatchedTileKeys: string[] = [];
 
@@ -93,7 +94,7 @@ const notificationService = new DashboardNotificationService({
     Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused()),
   getActiveTakeoverKey: () => {
     const active = hub.getActiveTakeover();
-    return active ? makeNodeSessionKey(active.nodeId, active.sessionId) : null;
+    return active ? makeNodeSessionKey(active.nodeId, active.sessionId) : lastFocusedWatchKey;
   },
   getNodeDisplayName: (nodeId) => {
     const found = hub.getSnapshot().nodes.find((n) => n.nodeId === nodeId);
@@ -117,6 +118,7 @@ function syncWindowVisibility(visible: boolean): void {
   hub.reconcileSubscriptions({
     dashboardWindowVisible: visible,
     activeTakeoverKey: active ? makeNodeSessionKey(active.nodeId, active.sessionId) : null,
+    focusedWatchKey: lastFocusedWatchKey,
     visibleTileKeys: lastVisibleTileKeys,
     watchedTileKeys: lastWatchedTileKeys,
   });
@@ -159,7 +161,7 @@ function connectDiscoveredNode(node: DiscoveredNode): void {
       tls: node.tls,
       credentials,
       clientName: 'Fishtank Global View',
-      clientVersion: '0.3.0',
+      clientVersion: '0.3.1',
     },
   });
 }
@@ -325,6 +327,16 @@ async function bootstrapDashboard(): Promise<void> {
   win.on('hide', () => syncWindowVisibility(false));
   win.on('restore', () => syncWindowVisibility(true));
   win.on('show', () => syncWindowVisibility(true));
+  win.on('enter-full-screen', () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send('dashboard:fullscreen-change', true);
+    }
+  });
+  win.on('leave-full-screen', () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send('dashboard:fullscreen-change', false);
+    }
+  });
 
   const devServerUrl = process.env.VITE_DEV_SERVER_URL?.trim();
   const rendererDir = path.resolve(__dirname, '../renderer');
@@ -338,10 +350,11 @@ async function bootstrapDashboard(): Promise<void> {
     senderOptions = { expectedFileUrlPrefix: pathToFileURL(rendererDir).href };
   }
 
-  // Intercept view-state updates so visibility hooks preserve latest visible/watched sets.
+  // Intercept view-state updates so visibility hooks preserve latest focus/visible/watched sets.
   const originalReconcile = hub.reconcileSubscriptions.bind(hub);
   hub.reconcileSubscriptions = ((view, forceNodeId) => {
     if (view) {
+      lastFocusedWatchKey = view.focusedWatchKey ?? null;
       lastVisibleTileKeys = [...view.visibleTileKeys];
       lastWatchedTileKeys = [...view.watchedTileKeys];
     }
@@ -358,6 +371,13 @@ async function bootstrapDashboard(): Promise<void> {
     isWindowVisible: () => dashboardWindowVisible,
     onRefreshNodes: refreshDiscoveredNodes,
     onRequestFramePort: () => frameChannel.attachToWebContents(win.webContents),
+    onSetFullscreen: (fullscreen) => {
+      if (win.isDestroyed()) {
+        return false;
+      }
+      win.setFullScreen(fullscreen);
+      return win.isFullScreen();
+    },
   });
 
   wireHubEvents();
@@ -394,6 +414,9 @@ async function bootstrapDashboard(): Promise<void> {
   });
 }
 
+let shutdownState: 'idle' | 'releasing' | 'done' = 'idle';
+const SHUTDOWN_RELEASE_TIMEOUT_MS = 1_500;
+
 function teardownAndZeroize(): void {
   if (discoveryPollTimer) {
     clearInterval(discoveryPollTimer);
@@ -416,12 +439,41 @@ app.on('second-instance', () => {
   }
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  if (shutdownState === 'done') {
+    return;
+  }
+  if (shutdownState === 'releasing') {
+    event.preventDefault();
+    return;
+  }
+
+  if (hub.getActiveTakeover()) {
+    event.preventDefault();
+    shutdownState = 'releasing';
+    let releaseTimer: ReturnType<typeof setTimeout> | null = null;
+    void Promise.race([
+      hub.releaseActiveTakeover().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        releaseTimer = setTimeout(resolve, SHUTDOWN_RELEASE_TIMEOUT_MS);
+        releaseTimer.unref?.();
+      }),
+    ]).finally(() => {
+      if (releaseTimer !== null) {
+        clearTimeout(releaseTimer);
+      }
+      teardownAndZeroize();
+      shutdownState = 'done';
+      app.quit();
+    });
+    return;
+  }
+
   teardownAndZeroize();
+  shutdownState = 'done';
 });
 
 app.on('window-all-closed', () => {
-  teardownAndZeroize();
   app.quit();
 });
 
