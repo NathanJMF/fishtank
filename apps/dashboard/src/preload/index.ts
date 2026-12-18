@@ -57,6 +57,9 @@ const INVOKE_CHANNELS = {
   TAKEOVER_INPUT_NAVIGATE: 'takeover:input-navigate',
   TAKEOVER_INPUT_VIEWPORT: 'takeover:input-viewport',
   TAKEOVER_SELECT_CHOOSE: 'takeover:select-choose',
+  TAKEOVER_TAB_NEW: 'takeover:tab-new',
+  TAKEOVER_TAB_SWITCH: 'takeover:tab-switch',
+  TAKEOVER_TAB_CLOSE: 'takeover:tab-close',
   DIALOG_HANDLE: 'dialog:handle',
   AUTH401_RESPOND: 'auth401:respond',
   AUTH401_CANCEL: 'auth401:cancel',
@@ -322,6 +325,35 @@ const dashboardBridge: FishtankDashboardBridgeApi = {
       nodeId,
       sessionId,
       values,
+    })) as { ok: boolean };
+  },
+
+  async tabNew(
+    nodeId: string,
+    sessionId: string,
+    opts?: { url?: string; activate?: boolean },
+  ): Promise<{ ok: boolean }> {
+    return (await ipcRenderer.invoke(INVOKE_CHANNELS.TAKEOVER_TAB_NEW, {
+      nodeId,
+      sessionId,
+      ...(opts?.url !== undefined ? { url: opts.url } : {}),
+      ...(opts?.activate !== undefined ? { activate: opts.activate } : {}),
+    })) as { ok: boolean };
+  },
+
+  async tabSwitch(nodeId: string, sessionId: string, tabId: string): Promise<{ ok: boolean }> {
+    return (await ipcRenderer.invoke(INVOKE_CHANNELS.TAKEOVER_TAB_SWITCH, {
+      nodeId,
+      sessionId,
+      tabId,
+    })) as { ok: boolean };
+  },
+
+  async tabClose(nodeId: string, sessionId: string, tabId: string): Promise<{ ok: boolean }> {
+    return (await ipcRenderer.invoke(INVOKE_CHANNELS.TAKEOVER_TAB_CLOSE, {
+      nodeId,
+      sessionId,
+      tabId,
     })) as { ok: boolean };
   },
 

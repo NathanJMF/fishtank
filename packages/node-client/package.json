@@ -1,6 +1,6 @@
 {
   "name": "@fishtank/node-client",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -18,7 +18,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@fish/protocol": "file:../../vendor/fish-protocol-0.2.0.tgz",
+    "@fish/protocol": "file:../../vendor/fish-protocol-0.3.0.tgz",
     "ws": "^8.18.2",
     "zod": "^3.24.4"
   },

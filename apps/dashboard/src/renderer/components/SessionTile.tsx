@@ -111,6 +111,7 @@ export const SessionTile: React.FC<SessionTileProps> = ({
   }, [tileKey, onVisibilityChange]);
 
   const blockedCount = session.adblockBlockedCount ?? 0;
+  const tabs = session.tabs ?? [];
   const canPauseOrResume =
     session.state !== 'keeper_fill' &&
     session.state !== 'human_control' &&
@@ -212,6 +213,20 @@ export const SessionTile: React.FC<SessionTileProps> = ({
 
       <footer className="ft-tile-footer">
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          {tabs.length > 1 && (
+            <span
+              className="ft-mini-chip ft-mini-chip-tabs"
+              data-testid="tile-tab-count"
+              title={tabs
+                .map(
+                  (t, idx) =>
+                    `${idx + 1}. ${t.title || t.url || 'New Tab'}${t.url ? ` (${t.url})` : ''}`,
+                )
+                .join('\n')}
+            >
+              {tabs.length} tabs
+            </span>
+          )}
           {blockedCount > 0 && (
             <span
               className="ft-mini-chip ft-mini-chip-adblock"

@@ -14,7 +14,7 @@ import {
   FishTlsPinMismatchError,
   type FishClientFrameEvent,
 } from '../fish-client.js';
-import { MockFishServer, makeSessionSummary } from './mock-fish-server.js';
+import { MockFishServer, makeSessionSummary, makeTabSummary } from './mock-fish-server.js';
 import { generateEcdsaCert } from './test-certs.js';
 
 const OWNER_TOKEN = `fown_${'1'.repeat(64)}`;
@@ -552,5 +552,167 @@ describe('FishClient (TLS 1.3 HTTPS + WSS)', () => {
       keepViewport: true,
       pause: true,
     });
+  });
+
+  it('supports multi-tab Owner HTTP endpoints, WS tab takeover commands, and live session.updated propagation', async () => {
+    const serverCert = generateEcdsaCert({
+      subject: { cn: 'node-tabs-01' },
+      ipv4Addresses: ['127.0.0.1'],
+    });
+    const initialTab = makeTabSummary({
+      tabId: 'tab_01',
+      index: 0,
+      title: 'Home Page',
+      url: 'https://home.example.com/',
+      active: true,
+    });
+    const server = new MockFishServer({
+      nodeId: 'node-tabs-01',
+      serverCert,
+      expectedBearerToken: OWNER_TOKEN,
+      initialSessions: [
+        makeSessionSummary({
+          sessionId: 'sess_tabs',
+          title: initialTab.title,
+          url: initialTab.url,
+          origin: initialTab.origin,
+          activeTabId: initialTab.tabId,
+          tabs: [initialTab],
+        }),
+      ],
+    });
+    servers.push(server);
+    await server.start();
+
+    const provider = new NodeCredentialProvider({ safeStorage: mockSafeStorage });
+    const client = new FishClient({
+      nodeId: 'node-tabs-01',
+      url: server.url,
+      layer: 'layer1_static',
+      tls: { mode: 'pinned_sha256', leafSha256: serverCert.sha256 },
+      credentials: createBearerCredentials(provider, 'node-tabs-01'),
+    });
+    clients.push(client);
+
+    const updates: Array<{ activeTabId?: string; tabCount: number; url: string }> = [];
+    client.on('session.updated', ({ session }) => {
+      updates.push({
+        activeTabId: session.activeTabId,
+        tabCount: session.tabs?.length ?? 0,
+        url: session.url,
+      });
+    });
+
+    const welcome = await client.connect();
+    expect(welcome.capabilities).toContain('tabs.v1');
+    expect(welcome.nodeInfo.fishVersion).toBe('0.3.0');
+    const helloMsg = server.wsClientMessages.find((m) => m.type === 'hello');
+    expect(helloMsg).toMatchObject({
+      type: 'hello',
+      clientVersion: '0.3.0',
+      protocolMinor: 1,
+      capabilities: expect.arrayContaining(['tabs.v1']),
+    });
+
+    // 1. Owner HTTP multi-tab endpoints
+    const listed = await client.listTabs('sess_tabs');
+    expect(listed.activeTabId).toBe('tab_01');
+    expect(listed.tabs).toHaveLength(1);
+
+    const opened = await client.openTab('sess_tabs', {
+      url: 'https://docs.example.com/guide',
+      activate: true,
+    });
+    expect(opened.tab.url).toBe('https://docs.example.com/guide');
+    expect(opened.activeTabId).toBe(opened.tab.tabId);
+    expect(opened.tabs).toHaveLength(2);
+
+    const activated = await client.activateTab('sess_tabs', 'tab_01');
+    expect(activated.activeTabId).toBe('tab_01');
+    expect(activated.session.url).toBe('https://home.example.com/');
+
+    const navRes = await client.navigateSession('sess_tabs', {
+      action: 'goto',
+      url: 'https://home.example.com/settings',
+    });
+    expect(navRes.session.url).toBe('https://home.example.com/settings');
+
+    const closed = await client.closeTab('sess_tabs', opened.tab.tabId);
+    expect(closed.closedTabId).toBe(opened.tab.tabId);
+    expect(closed.tabs).toHaveLength(1);
+    expect(closed.activeTabId).toBe('tab_01');
+
+    // 2. Owner WS fire-and-forget tab takeover commands
+    const lease = await client.acquireTakeover('sess_tabs');
+    updates.length = 0;
+
+    expect(
+      client.sendTabNew(
+        'sess_tabs',
+        lease.leaseId,
+        lease.controlEpoch,
+        'https://second.example.com/',
+        true,
+      ),
+    ).toBe(true);
+    await waitForCondition(() => updates.some((u) => u.tabCount === 2));
+    const newTabId = updates.at(-1)!.activeTabId!;
+    expect(newTabId).not.toBe('tab_01');
+
+    expect(client.sendTabSwitch('sess_tabs', lease.leaseId, lease.controlEpoch, 'tab_01')).toBe(
+      true,
+    );
+    await waitForCondition(() => updates.at(-1)?.activeTabId === 'tab_01');
+
+    expect(client.sendTabClose('sess_tabs', lease.leaseId, lease.controlEpoch, newTabId)).toBe(
+      true,
+    );
+    await waitForCondition(() => updates.at(-1)?.tabCount === 1);
+
+    expect(server.wsClientMessages.some((m) => m.type === 'tab.new')).toBe(true);
+    expect(
+      server.wsClientMessages.some((m) => m.type === 'tab.switch' && m.tabId === 'tab_01'),
+    ).toBe(true);
+    expect(
+      server.wsClientMessages.some((m) => m.type === 'tab.close' && m.tabId === newTabId),
+    ).toBe(true);
+  });
+
+  it('maintains full backward compatibility with legacy Fish v0.2.2 nodes without tabs.v1', async () => {
+    const serverCert = generateEcdsaCert({
+      subject: { cn: 'node-v022' },
+      ipv4Addresses: ['127.0.0.1'],
+    });
+    const server = new MockFishServer({
+      nodeId: 'node-v022',
+      serverCert,
+      expectedBearerToken: OWNER_TOKEN,
+      legacyV022: true,
+      initialSessions: [makeSessionSummary({ sessionId: 'sess_legacy' })],
+    });
+    servers.push(server);
+    await server.start();
+
+    const provider = new NodeCredentialProvider({ safeStorage: mockSafeStorage });
+    const client = new FishClient({
+      nodeId: 'node-v022',
+      url: server.url,
+      layer: 'layer1_static',
+      tls: { mode: 'pinned_sha256', leafSha256: serverCert.sha256 },
+      credentials: createBearerCredentials(provider, 'node-v022'),
+    });
+    clients.push(client);
+
+    const welcome = await client.connect();
+    expect(welcome.protocolMinor).toBe(0);
+    expect(welcome.nodeInfo.fishVersion).toBe('0.2.2');
+    expect(welcome.nodeInfo.capabilities).not.toContain('tabs.v1');
+    expect(welcome.sessions).toHaveLength(1);
+    expect(welcome.sessions[0]!.tabs).toBeUndefined();
+    expect(welcome.sessions[0]!.activeTabId).toBeUndefined();
+
+    const sessions = await client.listSessions();
+    expect(sessions[0]!.sessionId).toBe('sess_legacy');
+    expect(sessions[0]!.tabs).toBeUndefined();
   });
 });

@@ -6,6 +6,7 @@ import type {
   LanTlsPin,
   PendingTlsApproval,
   SessionSummary,
+  TabSummary,
   TakeoverSelectOpenedPayload,
 } from '@fish/protocol';
 import type { GlobalViewSnapshot, NodeStateSnapshot } from '@fishtank/node-client';
@@ -21,6 +22,31 @@ import { FrameBus } from '../frame-bus.js';
 afterEach(() => {
   cleanup();
 });
+
+function makeTab(overrides: Partial<TabSummary> & { tabId: string }): TabSummary {
+  const url = overrides.url ?? 'https://docs.example.com/';
+  let origin: string | null = null;
+  if (url !== 'about:blank') {
+    try {
+      origin = new URL(url).origin;
+    } catch {
+      origin = null;
+    }
+  }
+  return {
+    index: 0,
+    title: 'Docs Portal',
+    url,
+    origin,
+    active: true,
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
 
 function makeSession(overrides: Partial<SessionSummary> = {}): SessionSummary {
   return {
@@ -165,6 +191,9 @@ function createMockBridge(initialSnapshot: GlobalViewSnapshot) {
     sendInputNavigate: vi.fn(async () => ({ ok: true })),
     sendInputViewport: vi.fn(async () => ({ ok: true })),
     selectChoose: vi.fn(async () => ({ ok: true })),
+    tabNew: vi.fn(async () => ({ ok: true })),
+    tabSwitch: vi.fn(async () => ({ ok: true })),
+    tabClose: vi.fn(async () => ({ ok: true })),
     handleDialog: vi.fn(async () => ({ ok: true })),
     respondAuth401: vi.fn(async () => ({ ok: true })),
     cancelAuth401: vi.fn(async () => ({ ok: true })),
@@ -624,6 +653,340 @@ describe('Dashboard UI Components (SessionGrid, SessionTile, NodeBar, TakeoverCa
 
     const authDialog = await screen.findByTestId('remote-auth401-dialog');
     expect(authDialog.textContent).toContain('10.10.0.1:443');
+
+    frameBus.dispose();
+  });
+
+  it('shows tile tab count badge only for >1 tabs and searches background tab titles/URLs in SessionGrid', async () => {
+    const multiTabSession = makeSession({
+      sessionId: 'sess-multi',
+      title: 'Dashboard Home',
+      url: 'https://portal.example.com/home',
+      activeTabId: 'tab_1',
+      tabs: [
+        makeTab({
+          tabId: 'tab_1',
+          index: 0,
+          title: 'Dashboard Home',
+          url: 'https://portal.example.com/home',
+          active: true,
+        }),
+        makeTab({
+          tabId: 'tab_2',
+          index: 1,
+          title: 'Billing Invoices',
+          url: 'https://billing.example.com/invoices',
+          active: false,
+        }),
+        makeTab({
+          tabId: 'tab_3',
+          index: 2,
+          title: 'Release Notes',
+          url: 'https://releases.example.com/v030',
+          active: false,
+        }),
+      ],
+    });
+    const singleTabSession = makeSession({
+      sessionId: 'sess-single',
+      title: 'Solo Tab',
+      url: 'https://solo.example.com/',
+      activeTabId: 'tab_solo',
+      tabs: [
+        makeTab({
+          tabId: 'tab_solo',
+          index: 0,
+          title: 'Solo Tab',
+          url: 'https://solo.example.com/',
+          active: true,
+        }),
+      ],
+    });
+
+    const snapshot: GlobalViewSnapshot = {
+      nodes: [makeNode({ sessions: [multiTabSession, singleTabSession] })],
+      activity: [],
+      activeTakeover: null,
+      updatedAt: '2026-01-01T00:01:00.000Z',
+    };
+
+    const { bridge } = createMockBridge(snapshot);
+    const frameBus = new FrameBus({ autoListenWindow: false });
+
+    render(<App bridge={bridge} frameBus={frameBus} />);
+
+    // Only the 3-tab session displays the tab count badge; the 1-tab session hides it.
+    const badges = await screen.findAllByTestId('tile-tab-count');
+    expect(badges).toHaveLength(1);
+    expect(badges[0]!.textContent).toBe('3 tabs');
+    expect(badges[0]!.getAttribute('title')).toContain('Billing Invoices');
+    expect(badges[0]!.getAttribute('title')).toContain('https://releases.example.com/v030');
+
+    // Searching a background tab's title filters to the multi-tab session.
+    const searchInput = screen.getByLabelText('Search sessions');
+    fireEvent.change(searchInput, { target: { value: 'Billing Invoices' } });
+    expect(screen.queryByTestId('session-tile-node-alpha:sess-multi')).not.toBeNull();
+    expect(screen.queryByTestId('session-tile-node-alpha:sess-single')).toBeNull();
+
+    // Searching a background tab's URL also matches.
+    fireEvent.change(searchInput, { target: { value: 'releases.example.com' } });
+    expect(screen.queryByTestId('session-tile-node-alpha:sess-multi')).not.toBeNull();
+
+    frameBus.dispose();
+  });
+
+  it('supports TakeoverTabStrip, URL bar sync & LAN focus race preservation, shortcuts, overlay reset, and v0.2.2 degradation', async () => {
+    const tab1 = makeTab({
+      tabId: 'tab_1',
+      index: 0,
+      title: 'App Home',
+      url: 'https://app.example.com/home',
+      active: true,
+      loading: false,
+      canGoBack: false,
+      canGoForward: true,
+    });
+    const tab2 = makeTab({
+      tabId: 'tab_2',
+      index: 1,
+      title: '',
+      url: 'https://metrics.example.com/cpu',
+      active: false,
+      loading: true,
+      canGoBack: true,
+      canGoForward: false,
+    });
+
+    const v030Node = makeNode({
+      nodeId: 'node-v030',
+      name: 'Node v0.3.0',
+      nodeInfo: {
+        ...makeNode().nodeInfo!,
+        nodeId: 'node-v030',
+        fishVersion: '0.3.0',
+        protocolMinor: 1,
+        capabilities: ['binary_frames_v1', 'select_popover_v1', 'tabs.v1'],
+      },
+      sessions: [
+        makeSession({
+          sessionId: 'sess-1',
+          title: tab1.title,
+          url: tab1.url,
+          state: 'human_control',
+          activeTabId: 'tab_1',
+          tabs: [tab1, tab2],
+        }),
+      ],
+    });
+
+    const initialSnapshot: GlobalViewSnapshot = {
+      nodes: [v030Node],
+      activity: [],
+      activeTakeover: {
+        nodeId: 'node-v030',
+        sessionId: 'sess-1',
+        leaseId: 'lease-1',
+        takeoverId: 'tk-1',
+        controlEpoch: 2,
+        leaseExpiresAt: '2026-01-01T00:10:00.000Z',
+        viewport: { width: 1280, height: 720 },
+      },
+      updatedAt: '2026-01-01T00:01:00.000Z',
+    };
+
+    const { bridge, emitState, emitSelectOpened, emitFileChooser } =
+      createMockBridge(initialSnapshot);
+    const frameBus = new FrameBus({ autoListenWindow: false });
+
+    render(<App bridge={bridge} frameBus={frameBus} />);
+
+    // 1. Tab strip renders with active highlight, hostname fallback, and loading indicator.
+    const strip = await screen.findByTestId('takeover-tab-strip');
+    expect(strip).not.toBeNull();
+    const tab1El = screen.getByTestId('takeover-tab-tab_1');
+    const tab2El = screen.getByTestId('takeover-tab-tab_2');
+    expect(tab1El.getAttribute('aria-selected')).toBe('true');
+    expect(tab1El.className).toContain('is-active');
+    expect(tab2El.getAttribute('aria-selected')).toBe('false');
+    expect(tab2El.textContent).toContain('metrics.example.com');
+    expect(screen.getByTestId('takeover-tab-loading-tab_2')).not.toBeNull();
+
+    // Strict Back/Forward disabled states from active tab
+    expect((screen.getByLabelText('Back') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByLabelText('Forward') as HTMLButtonElement).disabled).toBe(false);
+
+    // 2. Click background tab -> bridge.tabSwitch
+    fireEvent.click(tab2El);
+    expect(bridge.tabSwitch).toHaveBeenCalledWith('node-v030', 'sess-1', 'tab_2');
+
+    // 3. Click close button '×' -> calls bridge.tabClose WITHOUT bubbling to tabSwitch!
+    vi.mocked(bridge.tabSwitch).mockClear();
+    fireEvent.click(screen.getByTestId('takeover-tab-close-tab_2'));
+    expect(bridge.tabClose).toHaveBeenCalledWith('node-v030', 'sess-1', 'tab_2');
+    expect(bridge.tabSwitch).not.toHaveBeenCalled();
+
+    // 4. Open overlays (<select> & file chooser), then switch activeTabId -> overlays clear immediately!
+    act(() => {
+      emitSelectOpened('node-v030', {
+        sessionId: 'sess-1',
+        rect: { x: 10, y: 10, width: 120, height: 28 },
+        options: [{ value: 'a', label: 'A', disabled: false, selected: true }],
+        selectedValues: ['a'],
+        multiple: false,
+      });
+      emitFileChooser('node-v030', 'sess-1');
+    });
+    expect(await screen.findByTestId('takeover-select-popover')).not.toBeNull();
+    expect(screen.getByTestId('takeover-file-chooser-banner')).not.toBeNull();
+
+    // 5. '+' new tab button clears & focuses URL bar immediately and preserves user typing across LAN session.updated!
+    const urlInput = screen.getByTestId('takeover-url-input') as HTMLInputElement;
+    fireEvent.click(screen.getByTestId('takeover-tab-new'));
+    expect(bridge.tabNew).toHaveBeenCalledWith('node-v030', 'sess-1', { activate: true });
+    expect(document.activeElement).toBe(urlInput);
+    expect(urlInput.value).toBe('');
+
+    // User begins typing BEFORE Fish node emits session.updated with new about:blank tab
+    fireEvent.change(urlInput, { target: { value: 'https://typed-during-lan.example.com' } });
+    expect(urlInput.value).toBe('https://typed-during-lan.example.com');
+
+    const tab3Blank = makeTab({
+      tabId: 'tab_3',
+      index: 2,
+      title: '',
+      url: 'about:blank',
+      origin: null,
+      active: true,
+    });
+    act(() => {
+      emitState({
+        ...initialSnapshot,
+        nodes: [
+          {
+            ...v030Node,
+            sessions: [
+              makeSession({
+                sessionId: 'sess-1',
+                title: '',
+                url: 'about:blank',
+                origin: null,
+                state: 'human_control',
+                activeTabId: 'tab_3',
+                tabs: [
+                  { ...tab1, active: false },
+                  { ...tab2, active: false },
+                  tab3Blank,
+                ],
+              }),
+            ],
+          },
+        ],
+      });
+    });
+
+    // Overlays cleared on activeTabId change; in-progress typing preserved without blur!
+    await waitFor(() => {
+      expect(screen.queryByTestId('takeover-select-popover')).toBeNull();
+      expect(screen.queryByTestId('takeover-file-chooser-banner')).toBeNull();
+    });
+    expect(urlInput.value).toBe('https://typed-during-lan.example.com');
+    expect(document.activeElement).toBe(urlInput);
+    expect(screen.getByTestId('takeover-tab-tab_3').textContent).toContain('New Tab');
+
+    // Switching back to tab_2 syncs URL bar to tab_2's URL and blurs stale edit.
+    act(() => {
+      emitState({
+        ...initialSnapshot,
+        nodes: [
+          {
+            ...v030Node,
+            sessions: [
+              makeSession({
+                sessionId: 'sess-1',
+                title: tab2.title,
+                url: tab2.url,
+                state: 'human_control',
+                activeTabId: 'tab_2',
+                tabs: [
+                  { ...tab1, active: false },
+                  { ...tab2, active: true },
+                  { ...tab3Blank, active: false },
+                ],
+              }),
+            ],
+          },
+        ],
+      });
+    });
+    await waitFor(() => {
+      expect(urlInput.value).toBe('https://metrics.example.com/cpu');
+    });
+    expect(document.activeElement).not.toBe(urlInput);
+
+    // 6. Keyboard shortcuts: Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+Shift+Tab work and do NOT forward to remote key input!
+    vi.mocked(bridge.tabNew).mockClear();
+    vi.mocked(bridge.tabClose).mockClear();
+    vi.mocked(bridge.tabSwitch).mockClear();
+    vi.mocked(bridge.sendInputKey).mockClear();
+
+    const canvasShell = screen.getByTestId('takeover-canvas-shell');
+    fireEvent.keyDown(canvasShell, { key: 't', code: 'KeyT', ctrlKey: true });
+    fireEvent.keyUp(canvasShell, { key: 't', code: 'KeyT', ctrlKey: true });
+    expect(bridge.tabNew).toHaveBeenCalledWith('node-v030', 'sess-1', { activate: true });
+
+    fireEvent.keyDown(canvasShell, { key: 'w', code: 'KeyW', ctrlKey: true });
+    fireEvent.keyUp(canvasShell, { key: 'w', code: 'KeyW', ctrlKey: true });
+    expect(bridge.tabClose).toHaveBeenCalledWith('node-v030', 'sess-1', 'tab_2');
+
+    // From tab_2 (index 1 of 3): Ctrl+Tab -> tab_3, Ctrl+Shift+Tab -> tab_1
+    fireEvent.keyDown(canvasShell, { key: 'Tab', code: 'Tab', ctrlKey: true });
+    fireEvent.keyUp(canvasShell, { key: 'Tab', code: 'Tab', ctrlKey: true });
+    expect(bridge.tabSwitch).toHaveBeenCalledWith('node-v030', 'sess-1', 'tab_3');
+
+    fireEvent.keyDown(canvasShell, { key: 'Tab', code: 'Tab', ctrlKey: true, shiftKey: true });
+    fireEvent.keyUp(canvasShell, { key: 'Tab', code: 'Tab', ctrlKey: true, shiftKey: true });
+    expect(bridge.tabSwitch).toHaveBeenCalledWith('node-v030', 'sess-1', 'tab_1');
+
+    // None of the tab shortcut keyDown/keyUp events were forwarded to the remote page!
+    expect(bridge.sendInputKey).not.toHaveBeenCalled();
+
+    // 7. Graceful degradation on Fish v0.2.2 node (no 'tabs.v1' capability, no tabs array)
+    act(() => {
+      emitState({
+        nodes: [
+          makeNode({
+            nodeId: 'node-v022',
+            name: 'Legacy Node',
+            sessions: [
+              makeSession({
+                sessionId: 'sess-legacy',
+                title: 'Legacy Page',
+                url: 'https://legacy.example.com/',
+                state: 'human_control',
+              }),
+            ],
+          }),
+        ],
+        activity: [],
+        activeTakeover: {
+          nodeId: 'node-v022',
+          sessionId: 'sess-legacy',
+          leaseId: 'lease-old',
+          takeoverId: 'tk-old',
+          controlEpoch: 1,
+          leaseExpiresAt: '2026-01-01T00:10:00.000Z',
+          viewport: { width: 1280, height: 720 },
+        },
+        updatedAt: '2026-01-01T00:02:00.000Z',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('takeover-tab-strip')).toBeNull();
+    });
+    // Back/Forward remain enabled when activeTab is undefined on legacy nodes!
+    expect((screen.getByLabelText('Back') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByLabelText('Forward') as HTMLButtonElement).disabled).toBe(false);
 
     frameBus.dispose();
   });

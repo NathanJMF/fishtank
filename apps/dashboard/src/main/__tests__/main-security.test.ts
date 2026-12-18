@@ -304,6 +304,9 @@ describe('registerDashboardIpcHandlers', () => {
     // TAKEOVER_RELEASE must forward pause atomically to hub.releaseActiveTakeover without calling client.pauseSession.
     const releaseSpy = vi.spyOn(hub, 'releaseActiveTakeover').mockResolvedValue(undefined);
     const pauseSessionSpy = vi.fn();
+    const sendTabNewSpy = vi.fn().mockReturnValue(true);
+    const sendTabSwitchSpy = vi.fn().mockReturnValue(true);
+    const sendTabCloseSpy = vi.fn().mockReturnValue(true);
     vi.spyOn(hub, 'getActiveTakeover').mockReturnValue({
       nodeId: 'node-a',
       sessionId: 'sess-1',
@@ -315,6 +318,9 @@ describe('registerDashboardIpcHandlers', () => {
     });
     vi.spyOn(hub, 'getClient').mockReturnValue({
       pauseSession: pauseSessionSpy,
+      sendTabNew: sendTabNewSpy,
+      sendTabSwitch: sendTabSwitchSpy,
+      sendTabClose: sendTabCloseSpy,
     } as unknown as ReturnType<MultiNodeHub['getClient']>);
 
     const releaseRes = await handlers.get(DASHBOARD_IPC_CHANNELS.TAKEOVER_RELEASE)!(
@@ -329,6 +335,71 @@ describe('registerDashboardIpcHandlers', () => {
       pause: true,
     });
     expect(pauseSessionSpy).not.toHaveBeenCalled();
+
+    // Multi-tab takeover IPC channels enforce .strict() Zod validation, active takeover lease, and forward cleanly.
+    expect(
+      await handlers.get(DASHBOARD_IPC_CHANNELS.TAKEOVER_TAB_NEW)!(authorizedEvent, {
+        nodeId: 'node-a',
+        sessionId: 'sess-1',
+        url: 'https://docs.example.com/',
+        activate: true,
+      }),
+    ).toEqual({ ok: true });
+    expect(sendTabNewSpy).toHaveBeenCalledWith(
+      'sess-1',
+      'lease-1',
+      2,
+      'https://docs.example.com/',
+      true,
+    );
+
+    expect(
+      await handlers.get(DASHBOARD_IPC_CHANNELS.TAKEOVER_TAB_SWITCH)!(authorizedEvent, {
+        nodeId: 'node-a',
+        sessionId: 'sess-1',
+        tabId: 'tab_02',
+      }),
+    ).toEqual({ ok: true });
+    expect(sendTabSwitchSpy).toHaveBeenCalledWith('sess-1', 'lease-1', 2, 'tab_02');
+
+    expect(
+      await handlers.get(DASHBOARD_IPC_CHANNELS.TAKEOVER_TAB_CLOSE)!(authorizedEvent, {
+        nodeId: 'node-a',
+        sessionId: 'sess-1',
+        tabId: 'tab_02',
+      }),
+    ).toEqual({ ok: true });
+    expect(sendTabCloseSpy).toHaveBeenCalledWith('sess-1', 'lease-1', 2, 'tab_02');
+
+    // Reject unknown extra fields (.strict()), disallowed URL schemes, invalid tabId, and wrong session lease.
+    await expect(
+      handlers.get(DASHBOARD_IPC_CHANNELS.TAKEOVER_TAB_NEW)!(authorizedEvent, {
+        nodeId: 'node-a',
+        sessionId: 'sess-1',
+        extraProp: true,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      handlers.get(DASHBOARD_IPC_CHANNELS.TAKEOVER_TAB_NEW)!(authorizedEvent, {
+        nodeId: 'node-a',
+        sessionId: 'sess-1',
+        url: 'javascript:alert(1)',
+      }),
+    ).rejects.toThrow();
+    await expect(
+      handlers.get(DASHBOARD_IPC_CHANNELS.TAKEOVER_TAB_SWITCH)!(authorizedEvent, {
+        nodeId: 'node-a',
+        sessionId: 'sess-1',
+        tabId: 'invalid-tab-id',
+      }),
+    ).rejects.toThrow();
+    await expect(
+      handlers.get(DASHBOARD_IPC_CHANNELS.TAKEOVER_TAB_CLOSE)!(authorizedEvent, {
+        nodeId: 'node-a',
+        sessionId: 'sess-other',
+        tabId: 'tab_02',
+      }),
+    ).rejects.toThrow(/No active takeover lease/);
 
     disposable.dispose();
     expect(handlers.size).toBe(0);

@@ -436,6 +436,56 @@ export class MultiNodeHub extends EventEmitter<MultiNodeHubEventMap> {
   }
 
   /**
+   * Sends a fire-and-forget `tab.new` WS command over the active takeover lease for `(nodeId, sessionId)`.
+   */
+  sendTabNew(
+    nodeId: string,
+    sessionId: string,
+    url?: string,
+    activate?: boolean,
+  ): boolean {
+    const active = this.activeTakeover;
+    if (!active || active.nodeId !== nodeId || active.sessionId !== sessionId) {
+      return false;
+    }
+    const client = this.getClient(nodeId);
+    if (!client) {
+      return false;
+    }
+    return client.sendTabNew(active.sessionId, active.leaseId, active.controlEpoch, url, activate);
+  }
+
+  /**
+   * Sends a fire-and-forget `tab.switch` WS command over the active takeover lease for `(nodeId, sessionId)`.
+   */
+  sendTabSwitch(nodeId: string, sessionId: string, tabId: string): boolean {
+    const active = this.activeTakeover;
+    if (!active || active.nodeId !== nodeId || active.sessionId !== sessionId) {
+      return false;
+    }
+    const client = this.getClient(nodeId);
+    if (!client) {
+      return false;
+    }
+    return client.sendTabSwitch(active.sessionId, active.leaseId, active.controlEpoch, tabId);
+  }
+
+  /**
+   * Sends a fire-and-forget `tab.close` WS command over the active takeover lease for `(nodeId, sessionId)`.
+   */
+  sendTabClose(nodeId: string, sessionId: string, tabId: string): boolean {
+    const active = this.activeTakeover;
+    if (!active || active.nodeId !== nodeId || active.sessionId !== sessionId) {
+      return false;
+    }
+    const client = this.getClient(nodeId);
+    if (!client) {
+      return false;
+    }
+    return client.sendTabClose(active.sessionId, active.leaseId, active.controlEpoch, tabId);
+  }
+
+  /**
    * Declaratively reconciles per-node `stream.subscribe` tiers from Global View state:
    * - `!dashboardWindowVisible` => all nodes immediately receive `'none'` / `{}`
    * - `activeTakeoverKey` set => ONLY that `(nodeId, sessionId)` receives `'takeover'`;

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   AdblockPolicyUpdateSchema,
+  AllowedNavigationUrlSchema,
   HttpsOriginSchema,
   OWNER_TOKEN_REGEX,
   OwnerSessionCreateRequestSchema,
@@ -10,6 +11,7 @@ import {
   RemoteViewportEventSchema,
   SessionIdSchema,
   Sha256HexSchema,
+  TabIdSchema,
   TlsPinDecisionSchema,
 } from '@fish/protocol';
 import {
@@ -49,6 +51,9 @@ export const DASHBOARD_IPC_CHANNELS = {
   TAKEOVER_INPUT_NAVIGATE: 'takeover:input-navigate',
   TAKEOVER_INPUT_VIEWPORT: 'takeover:input-viewport',
   TAKEOVER_SELECT_CHOOSE: 'takeover:select-choose',
+  TAKEOVER_TAB_NEW: 'takeover:tab-new',
+  TAKEOVER_TAB_SWITCH: 'takeover:tab-switch',
+  TAKEOVER_TAB_CLOSE: 'takeover:tab-close',
   DIALOG_HANDLE: 'dialog:handle',
   AUTH401_RESPOND: 'auth401:respond',
   AUTH401_CANCEL: 'auth401:cancel',
@@ -715,6 +720,71 @@ export function registerDashboardIpcHandlers(
       controlEpoch: active.controlEpoch,
       values: parsed.values,
     });
+    return { ok };
+  });
+
+  handle(DASHBOARD_IPC_CHANNELS.TAKEOVER_TAB_NEW, (_event, raw) => {
+    const parsed = z
+      .object({
+        nodeId: NodeIdSchema,
+        sessionId: SessionIdSchema,
+        url: AllowedNavigationUrlSchema.optional(),
+        activate: z.boolean().optional(),
+      })
+      .strict()
+      .parse(raw);
+
+    const active = requireActiveTakeoverFor(parsed.nodeId, parsed.sessionId);
+    const client = requireClient(parsed.nodeId);
+    const ok = client.sendTabNew(
+      active.sessionId,
+      active.leaseId,
+      active.controlEpoch,
+      parsed.url,
+      parsed.activate,
+    );
+    return { ok };
+  });
+
+  handle(DASHBOARD_IPC_CHANNELS.TAKEOVER_TAB_SWITCH, (_event, raw) => {
+    const parsed = z
+      .object({
+        nodeId: NodeIdSchema,
+        sessionId: SessionIdSchema,
+        tabId: TabIdSchema,
+      })
+      .strict()
+      .parse(raw);
+
+    const active = requireActiveTakeoverFor(parsed.nodeId, parsed.sessionId);
+    const client = requireClient(parsed.nodeId);
+    const ok = client.sendTabSwitch(
+      active.sessionId,
+      active.leaseId,
+      active.controlEpoch,
+      parsed.tabId,
+    );
+    return { ok };
+  });
+
+  handle(DASHBOARD_IPC_CHANNELS.TAKEOVER_TAB_CLOSE, (_event, raw) => {
+    const parsed = z
+      .object({
+        nodeId: NodeIdSchema,
+        sessionId: SessionIdSchema,
+        tabId: TabIdSchema,
+      })
+      .strict()
+      .parse(raw);
+
+    const active = requireActiveTakeoverFor(parsed.nodeId, parsed.sessionId);
+    const client = requireClient(parsed.nodeId);
+    const ok = client.sendTabClose(
+      active.sessionId,
+      active.leaseId,
+      active.controlEpoch,
+      parsed.tabId,
+    );
     return { ok };
   });
 

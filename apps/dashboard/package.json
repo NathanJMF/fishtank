@@ -1,6 +1,6 @@
 {
   "name": "@fishtank/dashboard",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Fishtank Owner Global View Electron desktop dashboard for remote Fish browser nodes",
   "homepage": "https://example.invalid/fishtank",
@@ -18,7 +18,7 @@
     "pack:linux": "pnpm run build && electron-builder --linux --x64 --config electron-builder.yml"
   },
   "dependencies": {
-    "@fish/protocol": "file:../../vendor/fish-protocol-0.2.0.tgz",
+    "@fish/protocol": "file:../../vendor/fish-protocol-0.3.0.tgz",
     "@fishtank/node-client": "workspace:*",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

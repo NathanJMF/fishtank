@@ -18,6 +18,8 @@ import {
   OWNER_WS_SUBPROTOCOL,
   OpenActivityEventSchema,
   OwnerErrorSchema,
+  OwnerNavigateRequestSchema,
+  OwnerNavigateResponseSchema,
   OwnerNodeInfoSchema,
   OwnerSessionCreateRequestSchema,
   OwnerSessionCreateResponseSchema,
@@ -25,6 +27,11 @@ import {
   OwnerSessionPauseRequestSchema,
   OwnerSessionPauseResponseSchema,
   OwnerSessionResumeResponseSchema,
+  OwnerTabActivateResponseSchema,
+  OwnerTabCloseResponseSchema,
+  OwnerTabCreateRequestSchema,
+  OwnerTabCreateResponseSchema,
+  OwnerTabListResponseSchema,
   OwnerTokenCreateRequestSchema,
   OwnerTokenCreateResponseSchema,
   OwnerTokenInfoSchema,
@@ -32,6 +39,7 @@ import {
   PendingTlsApprovalSchema,
   SHA256_HEX_REGEX,
   SessionIdSchema,
+  TabIdSchema,
   TlsPinDecisionSchema,
   decodeBinaryFrame,
   safeParseOwnerWsServerMessage,
@@ -43,8 +51,15 @@ import {
   type OpenActivityEvent,
   type OwnerError,
   type OwnerErrorCode,
+  type OwnerNavigateRequest,
+  type OwnerNavigateResponse,
   type OwnerNodeInfo,
   type OwnerSessionCreateRequest,
+  type OwnerTabActivateResponse,
+  type OwnerTabCloseResponse,
+  type OwnerTabCreateRequestInput,
+  type OwnerTabCreateResponse,
+  type OwnerTabListResponse,
   type OwnerTokenCreateRequest,
   type OwnerTokenCreateResponse,
   type OwnerTokenInfo,
@@ -208,7 +223,7 @@ const DEFAULT_TAKEOVER_GRACE_WINDOW_MS = 45_000;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 15_000;
 const MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024;
-const CLIENT_CAPABILITIES = ['binary_frames_v1', 'select_popover_v1'] as const;
+const CLIENT_CAPABILITIES = ['binary_frames_v1', 'select_popover_v1', 'tabs.v1'] as const;
 
 const TERMINAL_WS_CLOSE_CODES = new Set<number>([4001, 4002, 4003]);
 
@@ -581,7 +596,7 @@ export class FishClient extends EventEmitter<FishClientEventMap> {
 
     this.clientId = options.clientId ?? `fishtank-${crypto.randomBytes(6).toString('hex')}`;
     this.clientName = options.clientName ?? 'Fishtank Global View';
-    this.clientVersion = options.clientVersion ?? '0.2.0';
+    this.clientVersion = options.clientVersion ?? '0.3.0';
     this.httpTimeoutMs = options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     this.welcomeTimeoutMs = options.welcomeTimeoutMs ?? DEFAULT_WELCOME_TIMEOUT_MS;
     this.takeoverAcquireTimeoutMs =
@@ -667,6 +682,63 @@ export class FishClient extends EventEmitter<FishClientEventMap> {
       `/api/v1/owner/sessions/${encodeURIComponent(validId)}/resume`,
     );
     return OwnerSessionResumeResponseSchema.parse(raw).session;
+  }
+
+  async listTabs(sessionId: string): Promise<OwnerTabListResponse> {
+    const validId = SessionIdSchema.parse(sessionId);
+    const raw = await this.requestJson(
+      'GET',
+      `/api/v1/owner/sessions/${encodeURIComponent(validId)}/tabs`,
+    );
+    return OwnerTabListResponseSchema.parse(raw);
+  }
+
+  async openTab(
+    sessionId: string,
+    req: OwnerTabCreateRequestInput = {},
+  ): Promise<OwnerTabCreateResponse> {
+    const validId = SessionIdSchema.parse(sessionId);
+    const body = OwnerTabCreateRequestSchema.parse(req);
+    const raw = await this.requestJson(
+      'POST',
+      `/api/v1/owner/sessions/${encodeURIComponent(validId)}/tabs`,
+      body,
+    );
+    return OwnerTabCreateResponseSchema.parse(raw);
+  }
+
+  async activateTab(sessionId: string, tabId: string): Promise<OwnerTabActivateResponse> {
+    const validId = SessionIdSchema.parse(sessionId);
+    const validTabId = TabIdSchema.parse(tabId);
+    const raw = await this.requestJson(
+      'POST',
+      `/api/v1/owner/sessions/${encodeURIComponent(validId)}/tabs/${encodeURIComponent(validTabId)}/activate`,
+    );
+    return OwnerTabActivateResponseSchema.parse(raw);
+  }
+
+  async closeTab(sessionId: string, tabId: string): Promise<OwnerTabCloseResponse> {
+    const validId = SessionIdSchema.parse(sessionId);
+    const validTabId = TabIdSchema.parse(tabId);
+    const raw = await this.requestJson(
+      'DELETE',
+      `/api/v1/owner/sessions/${encodeURIComponent(validId)}/tabs/${encodeURIComponent(validTabId)}`,
+    );
+    return OwnerTabCloseResponseSchema.parse(raw);
+  }
+
+  async navigateSession(
+    sessionId: string,
+    req: OwnerNavigateRequest,
+  ): Promise<OwnerNavigateResponse> {
+    const validId = SessionIdSchema.parse(sessionId);
+    const body = OwnerNavigateRequestSchema.parse(req);
+    const raw = await this.requestJson(
+      'POST',
+      `/api/v1/owner/sessions/${encodeURIComponent(validId)}/navigate`,
+      body,
+    );
+    return OwnerNavigateResponseSchema.parse(raw);
   }
 
   async getTlsPins(): Promise<LanTlsPin[]> {
@@ -990,6 +1062,53 @@ export class FishClient extends EventEmitter<FishClientEventMap> {
     params: Omit<Extract<OwnerWsClientMessage, { type: 'takeover.select_choose' }>, 'type'>,
   ): boolean {
     return this.sendWsMessage({ type: 'takeover.select_choose', ...params });
+  }
+
+  sendTabNew(
+    sessionId: string,
+    leaseId: string,
+    controlEpoch: number,
+    url?: string,
+    activate?: boolean,
+  ): boolean {
+    return this.sendWsMessage({
+      type: 'tab.new',
+      sessionId,
+      leaseId,
+      controlEpoch,
+      ...(url !== undefined ? { url } : {}),
+      ...(activate !== undefined ? { activate } : {}),
+    });
+  }
+
+  sendTabSwitch(
+    sessionId: string,
+    leaseId: string,
+    controlEpoch: number,
+    tabId: string,
+  ): boolean {
+    return this.sendWsMessage({
+      type: 'tab.switch',
+      sessionId,
+      leaseId,
+      controlEpoch,
+      tabId,
+    });
+  }
+
+  sendTabClose(
+    sessionId: string,
+    leaseId: string,
+    controlEpoch: number,
+    tabId: string,
+  ): boolean {
+    return this.sendWsMessage({
+      type: 'tab.close',
+      sessionId,
+      leaseId,
+      controlEpoch,
+      tabId,
+    });
   }
 
   handleDialog(sessionId: string, accept: boolean, promptText?: string): boolean {

@@ -201,6 +201,14 @@ export interface FishtankDashboardBridgeApi {
   ): Promise<{ ok: boolean }>;
   selectChoose(nodeId: string, sessionId: string, values: string[]): Promise<{ ok: boolean }>;
 
+  tabNew(
+    nodeId: string,
+    sessionId: string,
+    opts?: { url?: string; activate?: boolean },
+  ): Promise<{ ok: boolean }>;
+  tabSwitch(nodeId: string, sessionId: string, tabId: string): Promise<{ ok: boolean }>;
+  tabClose(nodeId: string, sessionId: string, tabId: string): Promise<{ ok: boolean }>;
+
   handleDialog(
     nodeId: string,
     sessionId: string,

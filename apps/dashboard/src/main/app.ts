@@ -2,6 +2,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   BrowserWindow,
+  Menu,
   MessageChannelMain,
   Notification,
   app,
@@ -158,7 +159,7 @@ function connectDiscoveredNode(node: DiscoveredNode): void {
       tls: node.tls,
       credentials,
       clientName: 'Fishtank Global View',
-      clientVersion: '0.2.0',
+      clientVersion: '0.3.0',
     },
   });
 }
@@ -238,6 +239,41 @@ function wireHubEvents(): void {
 }
 
 async function bootstrapDashboard(): Promise<void> {
+  // Disable Electron's default Ctrl+W / Cmd+W close-window menu accelerator so
+  // Ctrl+W / Cmd+W closes the remote browser tab during Takeover instead of closing Fishtank.
+  if (process.platform === 'darwin') {
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([
+        {
+          label: app.name,
+          submenu: [
+            { role: 'about' },
+            { type: 'separator' },
+            { role: 'hide' },
+            { role: 'hideOthers' },
+            { role: 'unhide' },
+            { type: 'separator' },
+            { role: 'quit' },
+          ],
+        },
+        {
+          label: 'Edit',
+          submenu: [
+            { role: 'undo' },
+            { role: 'redo' },
+            { type: 'separator' },
+            { role: 'cut' },
+            { role: 'copy' },
+            { role: 'paste' },
+            { role: 'selectAll' },
+          ],
+        },
+      ]),
+    );
+  } else {
+    Menu.setApplicationMenu(null);
+  }
+
   const dashboardSession = electronSessionModule.fromPartition(DASHBOARD_PARTITION, {
     cache: false,
   });

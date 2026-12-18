@@ -244,6 +244,12 @@ textarea {
   color: #a5f3fc;
 }
 
+.ft-mini-chip-tabs {
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  color: #bae6fd;
+}
+
 .ft-mini-action {
   padding: 2px 7px;
   border-radius: 999px;
@@ -480,6 +486,11 @@ textarea {
   background: rgba(16, 38, 60, 0.9);
 }
 
+.ft-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .ft-takeover-url-form {
   flex: 1;
   min-width: 180px;
@@ -560,6 +571,139 @@ textarea {
 
 .ft-bg-needs-human-item:hover {
   background: rgba(120, 53, 15, 0.45);
+}
+
+/* Multi-Tab Strip inside Takeover */
+
+.ft-tab-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 8px;
+  background: rgba(6, 16, 28, 0.94);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  z-index: 20;
+}
+
+.ft-tab-list {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  padding-top: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(125, 211, 252, 0.25) transparent;
+}
+
+.ft-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 31px;
+  min-width: 112px;
+  max-width: 220px;
+  padding: 0 6px 0 10px;
+  border-radius: 7px 7px 0 0;
+  border: 1px solid var(--border-subtle);
+  border-bottom: none;
+  background: rgba(12, 26, 42, 0.65);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  user-select: none;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.ft-tab:hover {
+  background: rgba(16, 35, 56, 0.86);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.ft-tab.is-active {
+  background: var(--bg-glass-elevated);
+  border-color: var(--cyan);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: inset 0 2px 0 var(--cyan);
+}
+
+.ft-tab-loading {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(34, 211, 238, 0.28);
+  border-top-color: var(--cyan);
+  flex-shrink: 0;
+  animation: ft-tab-spin 0.8s linear infinite;
+}
+
+@keyframes ft-tab-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ft-tab-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ft-tab-close {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ft-tab-close:hover {
+  background: rgba(251, 113, 133, 0.24);
+  color: #fecdd3;
+}
+
+.ft-tab-add-btn {
+  align-self: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(14, 30, 48, 0.82);
+  color: var(--text-secondary);
+  display: grid;
+  place-items: center;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.ft-tab-add-btn:hover {
+  border-color: var(--cyan);
+  background: rgba(34, 211, 238, 0.16);
+  color: #ecfeff;
 }
 
 .ft-takeover-canvas-shell {

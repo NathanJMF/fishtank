@@ -4,6 +4,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import {
   OWNER_PROTOCOL_HEADER,
   OWNER_PROTOCOL_MAJOR,
+  OWNER_PROTOCOL_MINOR,
   OWNER_WS_SUBPROTOCOL,
   encodeBinaryFrame,
   type AdblockStats,
@@ -15,6 +16,7 @@ import {
   type OwnerWsClientMessage,
   type PendingTlsApproval,
   type SessionSummary,
+  type TabSummary,
 } from '@fish/protocol';
 import type { GeneratedCert } from './test-certs.js';
 
@@ -35,6 +37,35 @@ export interface MockFishServerOptions {
   readonly initialPendingTls?: PendingTlsApproval[];
   readonly initialTlsPins?: LanTlsPin[];
   readonly initialActivity?: OpenActivityEvent[];
+  readonly legacyV022?: boolean;
+}
+
+export function makeTabSummary(
+  overrides: Partial<TabSummary> & { tabId: string },
+): TabSummary {
+  const now = '2026-12-18T00:00:00.000Z';
+  const url = overrides.url ?? 'https://example.com/';
+  let origin: string | null = null;
+  if (url !== 'about:blank') {
+    try {
+      origin = new URL(url).origin;
+    } catch {
+      origin = null;
+    }
+  }
+  return {
+    index: 0,
+    title: `Tab ${overrides.tabId}`,
+    url,
+    origin,
+    active: true,
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
 }
 
 export function makeSessionSummary(overrides: Partial<SessionSummary> & { sessionId: string }): SessionSummary {
@@ -76,6 +107,7 @@ export class MockFishServer {
   private port = 0;
   private leaseCounter = 0;
   private controlEpoch = 1;
+  private tabCounter = 10;
 
   constructor(private readonly options: MockFishServerOptions) {
     this.nodeId = options.nodeId;
@@ -163,13 +195,16 @@ export class MockFishServer {
   }
 
   getNodeInfo(): OwnerNodeInfo {
+    const legacy = this.options.legacyV022 === true;
     return {
       nodeId: this.nodeId,
       nodeName: this.options.nodeName ?? `Mock Node ${this.nodeId}`,
-      fishVersion: '0.2.0',
+      fishVersion: legacy ? '0.2.2' : '0.3.0',
       protocolMajor: OWNER_PROTOCOL_MAJOR,
-      protocolMinor: 0,
-      capabilities: ['binary_frames_v1', 'select_popover_v1', 'adblock_v1'],
+      protocolMinor: legacy ? 0 : OWNER_PROTOCOL_MINOR,
+      capabilities: legacy
+        ? ['binary_frames_v1', 'select_popover_v1', 'adblock_v1']
+        : ['binary_frames_v1', 'select_popover_v1', 'adblock_v1', 'tabs.v1'],
       hostname: `${this.nodeId}.example.local`,
       platform: 'linux',
       arch: 'x64',
@@ -180,6 +215,40 @@ export class MockFishServer {
       activeSessions: this.sessions.filter((s) => s.state !== 'closed').length,
       maxSessions: 16,
     };
+  }
+
+  private ensureSessionTabs(session: SessionSummary): TabSummary[] {
+    if (!session.tabs || session.tabs.length === 0) {
+      const initialTab = makeTabSummary({
+        tabId: session.activeTabId ?? `tab_init_${session.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+        index: 0,
+        title: session.title,
+        url: session.url,
+        origin: session.origin,
+        active: true,
+      });
+      session.tabs = [initialTab];
+      session.activeTabId = initialTab.tabId;
+    }
+    return session.tabs;
+  }
+
+  private syncSessionActiveTab(session: SessionSummary, activeTabId: string): TabSummary {
+    const tabs = this.ensureSessionTabs(session);
+    const reindexed = tabs.map((t, idx) => ({
+      ...t,
+      index: idx,
+      active: t.tabId === activeTabId,
+    }));
+    const active = reindexed.find((t) => t.tabId === activeTabId) ?? reindexed[0]!;
+    active.active = true;
+    session.tabs = reindexed;
+    session.activeTabId = active.tabId;
+    session.title = active.title;
+    session.url = active.url;
+    session.origin = active.origin;
+    session.updatedAt = new Date().toISOString();
+    return active;
   }
 
   async start(): Promise<void> {
@@ -333,6 +402,148 @@ export class MockFishServer {
       return;
     }
 
+    const tabActivateMatch = /^\/api\/v1\/owner\/sessions\/([^/]+)\/tabs\/([^/]+)\/activate$/.exec(
+      pathname,
+    );
+    if (method === 'POST' && tabActivateMatch) {
+      const sid = decodeURIComponent(tabActivateMatch[1]!);
+      const tabId = decodeURIComponent(tabActivateMatch[2]!);
+      const existing = this.sessions.find((s) => s.sessionId === sid);
+      if (!existing) {
+        sendJson(404, { code: 'session_not_found', message: 'Session not found' });
+        return;
+      }
+      const tabs = this.ensureSessionTabs(existing);
+      if (!tabs.some((t) => t.tabId === tabId)) {
+        sendJson(404, { code: 'not_found', message: 'Tab not found' });
+        return;
+      }
+      const active = this.syncSessionActiveTab(existing, tabId);
+      this.broadcastJson({ type: 'session.updated', session: existing });
+      sendJson(200, {
+        tab: active,
+        tabs: existing.tabs,
+        activeTabId: existing.activeTabId,
+        session: existing,
+      });
+      return;
+    }
+
+    const tabItemMatch = /^\/api\/v1\/owner\/sessions\/([^/]+)\/tabs\/([^/]+)$/.exec(pathname);
+    if (method === 'DELETE' && tabItemMatch) {
+      const sid = decodeURIComponent(tabItemMatch[1]!);
+      const tabId = decodeURIComponent(tabItemMatch[2]!);
+      const existing = this.sessions.find((s) => s.sessionId === sid);
+      if (!existing) {
+        sendJson(404, { code: 'session_not_found', message: 'Session not found' });
+        return;
+      }
+      const tabs = this.ensureSessionTabs(existing);
+      const idx = tabs.findIndex((t) => t.tabId === tabId);
+      if (idx === -1) {
+        sendJson(404, { code: 'not_found', message: 'Tab not found' });
+        return;
+      }
+      const remaining = tabs.filter((t) => t.tabId !== tabId);
+      if (remaining.length === 0) {
+        this.tabCounter += 1;
+        remaining.push(
+          makeTabSummary({
+            tabId: `tab_${this.tabCounter}`,
+            index: 0,
+            title: '',
+            url: 'about:blank',
+            origin: null,
+            active: true,
+          }),
+        );
+      }
+      existing.tabs = remaining;
+      const nextActiveId =
+        existing.activeTabId === tabId
+          ? remaining[Math.min(idx, remaining.length - 1)]!.tabId
+          : (existing.activeTabId ?? remaining[0]!.tabId);
+      this.syncSessionActiveTab(existing, nextActiveId);
+      this.broadcastJson({ type: 'session.updated', session: existing });
+      sendJson(200, {
+        closedTabId: tabId,
+        activeTabId: existing.activeTabId,
+        tabs: existing.tabs,
+        session: existing,
+      });
+      return;
+    }
+
+    const tabsCollectionMatch = /^\/api\/v1\/owner\/sessions\/([^/]+)\/tabs$/.exec(pathname);
+    if (tabsCollectionMatch) {
+      const sid = decodeURIComponent(tabsCollectionMatch[1]!);
+      const existing = this.sessions.find((s) => s.sessionId === sid);
+      if (!existing) {
+        sendJson(404, { code: 'session_not_found', message: 'Session not found' });
+        return;
+      }
+      const tabs = this.ensureSessionTabs(existing);
+      if (method === 'GET') {
+        sendJson(200, {
+          tabs,
+          activeTabId: existing.activeTabId ?? tabs[0]!.tabId,
+          controlEpoch: existing.controlEpoch,
+        });
+        return;
+      }
+      if (method === 'POST') {
+        const body = (parsedBody ?? {}) as { url?: string; activate?: boolean };
+        this.tabCounter += 1;
+        const url = body.url ?? 'about:blank';
+        const activate = body.activate !== false;
+        const createdTab = makeTabSummary({
+          tabId: `tab_${this.tabCounter}`,
+          index: tabs.length,
+          title: url === 'about:blank' ? '' : `Page ${this.tabCounter}`,
+          url,
+          active: activate,
+        });
+        existing.tabs = [...tabs, createdTab];
+        const nextActiveId = activate
+          ? createdTab.tabId
+          : (existing.activeTabId ?? existing.tabs[0]!.tabId);
+        this.syncSessionActiveTab(existing, nextActiveId);
+        const syncedCreated = existing.tabs!.find((t) => t.tabId === createdTab.tabId)!;
+        this.broadcastJson({ type: 'session.updated', session: existing });
+        sendJson(201, {
+          tab: syncedCreated,
+          tabs: existing.tabs,
+          activeTabId: existing.activeTabId,
+          session: existing,
+        });
+        return;
+      }
+    }
+
+    const navigateMatch = /^\/api\/v1\/owner\/sessions\/([^/]+)\/navigate$/.exec(pathname);
+    if (method === 'POST' && navigateMatch) {
+      const sid = decodeURIComponent(navigateMatch[1]!);
+      const existing = this.sessions.find((s) => s.sessionId === sid);
+      if (!existing) {
+        sendJson(404, { code: 'session_not_found', message: 'Session not found' });
+        return;
+      }
+      const body = (parsedBody ?? {}) as { action: 'back' | 'forward' | 'reload' | 'goto'; url?: string };
+      const tabs = this.ensureSessionTabs(existing);
+      const activeId = existing.activeTabId ?? tabs[0]!.tabId;
+      const active = tabs.find((t) => t.tabId === activeId) ?? tabs[0]!;
+      if (body.action === 'goto' && body.url) {
+        active.url = body.url;
+        active.origin = body.url === 'about:blank' ? null : new URL(body.url).origin;
+        active.title = `Navigated ${body.url}`;
+        active.canGoBack = true;
+      }
+      this.syncSessionActiveTab(existing, active.tabId);
+      this.broadcastJson({ type: 'session.updated', session: existing });
+      sendJson(200, { session: existing });
+      return;
+    }
+
     const sessionActionMatch = /^\/api\/v1\/owner\/sessions\/([^/]+)(?:\/(pause|resume))?$/.exec(
       pathname,
     );
@@ -470,12 +681,15 @@ export class MockFishServer {
       this.wsClientMessages.push(parsed);
 
       if (parsed.type === 'hello') {
+        const legacy = this.options.legacyV022 === true;
         ws.send(
           JSON.stringify({
             type: 'welcome',
             protocolMajor: OWNER_PROTOCOL_MAJOR,
-            protocolMinor: 0,
-            capabilities: ['binary_frames_v1', 'select_popover_v1'],
+            protocolMinor: legacy ? 0 : OWNER_PROTOCOL_MINOR,
+            capabilities: legacy
+              ? ['binary_frames_v1', 'select_popover_v1']
+              : ['binary_frames_v1', 'select_popover_v1', 'tabs.v1'],
             nodeInfo: this.getNodeInfo(),
             sessions: this.sessions,
             pendingTls: this.pendingTls,
@@ -509,6 +723,65 @@ export class MockFishServer {
             controlEpoch: this.controlEpoch,
           }),
         );
+      } else if (parsed.type === 'tab.new') {
+        const existing = this.sessions.find((s) => s.sessionId === parsed.sessionId);
+        if (existing) {
+          const tabs = this.ensureSessionTabs(existing);
+          this.tabCounter += 1;
+          const url = parsed.url ?? 'about:blank';
+          const activate = parsed.activate !== false;
+          const createdTab = makeTabSummary({
+            tabId: `tab_${this.tabCounter}`,
+            index: tabs.length,
+            title: url === 'about:blank' ? '' : `WS Tab ${this.tabCounter}`,
+            url,
+            active: activate,
+          });
+          existing.tabs = [...tabs, createdTab];
+          const nextActiveId = activate
+            ? createdTab.tabId
+            : (existing.activeTabId ?? existing.tabs[0]!.tabId);
+          this.syncSessionActiveTab(existing, nextActiveId);
+          this.broadcastJson({ type: 'session.updated', session: existing });
+        }
+      } else if (parsed.type === 'tab.switch') {
+        const existing = this.sessions.find((s) => s.sessionId === parsed.sessionId);
+        if (existing) {
+          const tabs = this.ensureSessionTabs(existing);
+          if (tabs.some((t) => t.tabId === parsed.tabId)) {
+            this.syncSessionActiveTab(existing, parsed.tabId);
+            this.broadcastJson({ type: 'session.updated', session: existing });
+          }
+        }
+      } else if (parsed.type === 'tab.close') {
+        const existing = this.sessions.find((s) => s.sessionId === parsed.sessionId);
+        if (existing) {
+          const tabs = this.ensureSessionTabs(existing);
+          const idx = tabs.findIndex((t) => t.tabId === parsed.tabId);
+          if (idx !== -1) {
+            const remaining = tabs.filter((t) => t.tabId !== parsed.tabId);
+            if (remaining.length === 0) {
+              this.tabCounter += 1;
+              remaining.push(
+                makeTabSummary({
+                  tabId: `tab_${this.tabCounter}`,
+                  index: 0,
+                  title: '',
+                  url: 'about:blank',
+                  origin: null,
+                  active: true,
+                }),
+              );
+            }
+            existing.tabs = remaining;
+            const nextActiveId =
+              existing.activeTabId === parsed.tabId
+                ? remaining[Math.min(idx, remaining.length - 1)]!.tabId
+                : (existing.activeTabId ?? remaining[0]!.tabId);
+            this.syncSessionActiveTab(existing, nextActiveId);
+            this.broadcastJson({ type: 'session.updated', session: existing });
+          }
+        }
       }
     });
   }

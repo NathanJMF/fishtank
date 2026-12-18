@@ -1,5 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { SessionSummary } from '@fish/protocol';
+
+function normalizeDisplayUrl(url: string | undefined): string {
+  if (!url || url === 'about:blank') {
+    return '';
+  }
+  return url;
+}
 
 export interface BackgroundNeedsHumanItem {
   readonly nodeId: string;
@@ -14,6 +21,9 @@ export interface TakeoverBarProps {
   pendingTlsCount: number;
   activityOpen: boolean;
   backgroundNeedsHuman: readonly BackgroundNeedsHumanItem[];
+  urlInputRef?: React.RefObject<HTMLInputElement | null>;
+  pendingNewTabFocusRef?: React.MutableRefObject<boolean>;
+  prepareNewTabFocusRef?: React.MutableRefObject<(() => void) | null>;
   onBack: () => void;
   onForward: () => void;
   onReload: () => void;
@@ -32,6 +42,9 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
   pendingTlsCount,
   activityOpen,
   backgroundNeedsHuman,
+  urlInputRef: externalUrlInputRef,
+  pendingNewTabFocusRef,
+  prepareNewTabFocusRef,
   onBack,
   onForward,
   onReload,
@@ -42,14 +55,72 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
   onPauseAndRelease,
   onHandback,
 }) => {
-  const [urlDraft, setUrlDraft] = useState(session.url || '');
+  const localUrlInputRef = useRef<HTMLInputElement | null>(null);
+  const urlInputRef = externalUrlInputRef ?? localUrlInputRef;
+
+  const [urlDraft, setUrlDraft] = useState(() => normalizeDisplayUrl(session.url));
   const [urlFocused, setUrlFocused] = useState(false);
   const [humanNote, setHumanNote] = useState('');
   const [switcherOpen, setSwitcherOpen] = useState(false);
 
+  const prevSessionIdRef = useRef<string>(session.sessionId);
+  const prevActiveTabIdRef = useRef<string | undefined>(session.activeTabId);
+
+  // Register synchronous helper so App.tsx can clear + focus the URL bar immediately
+  // on '+' click or Ctrl/Cmd+T before the remote Fish node finishes creating the tab.
+  useEffect(() => {
+    if (!prepareNewTabFocusRef) {
+      return;
+    }
+    prepareNewTabFocusRef.current = () => {
+      setUrlDraft('');
+      setUrlFocused(true);
+      const el = urlInputRef.current;
+      if (el) {
+        el.focus();
+        el.select();
+      }
+    };
+    return () => {
+      prepareNewTabFocusRef.current = null;
+    };
+  }, [prepareNewTabFocusRef, urlInputRef]);
+
+  // Sync URL bar when the active session or active tab changes.
+  useEffect(() => {
+    const sessionChanged = prevSessionIdRef.current !== session.sessionId;
+    const tabChanged = prevActiveTabIdRef.current !== session.activeTabId;
+    prevSessionIdRef.current = session.sessionId;
+    prevActiveTabIdRef.current = session.activeTabId;
+
+    if (!sessionChanged && !tabChanged) {
+      return;
+    }
+
+    // Preserve in-progress user typing when a newly requested about:blank tab becomes active.
+    if (
+      !sessionChanged &&
+      pendingNewTabFocusRef?.current &&
+      (!session.url || session.url === 'about:blank')
+    ) {
+      pendingNewTabFocusRef.current = false;
+      return;
+    }
+
+    if (pendingNewTabFocusRef) {
+      pendingNewTabFocusRef.current = false;
+    }
+
+    setUrlDraft(normalizeDisplayUrl(session.url));
+    setUrlFocused(false);
+    if (document.activeElement === urlInputRef.current) {
+      urlInputRef.current?.blur();
+    }
+  }, [session.sessionId, session.activeTabId, session.url, pendingNewTabFocusRef, urlInputRef]);
+
   useEffect(() => {
     if (!urlFocused) {
-      setUrlDraft(session.url || '');
+      setUrlDraft(normalizeDisplayUrl(session.url));
     }
   }, [session.url, urlFocused]);
 
@@ -70,8 +141,16 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
         ? trimmed
         : `https://${trimmed}`;
     onNavigateGoto(normalized);
+    if (pendingNewTabFocusRef) {
+      pendingNewTabFocusRef.current = false;
+    }
     setUrlFocused(false);
   };
+
+  const activeTab =
+    session.tabs?.find((tab) =>
+      session.activeTabId !== undefined ? tab.tabId === session.activeTabId : tab.active,
+    ) ?? undefined;
 
   const trimmedNote = humanNote.trim() || undefined;
   const blockedCount = session.adblockBlockedCount ?? 0;
@@ -84,6 +163,7 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
           className="ft-icon-btn"
           aria-label="Back"
           title="Back"
+          disabled={activeTab?.canGoBack === false}
           onClick={onBack}
         >
           ←
@@ -93,6 +173,7 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
           className="ft-icon-btn"
           aria-label="Forward"
           title="Forward"
+          disabled={activeTab?.canGoForward === false}
           onClick={onForward}
         >
           →
@@ -125,13 +206,20 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
 
       <form className="ft-takeover-url-form" onSubmit={handleUrlSubmit}>
         <input
+          ref={urlInputRef}
           type="text"
           className="ft-takeover-url-input"
           aria-label="Takeover URL bar"
+          placeholder="Enter URL…"
           data-testid="takeover-url-input"
           value={urlDraft}
           onFocus={() => setUrlFocused(true)}
-          onBlur={() => setUrlFocused(false)}
+          onBlur={() => {
+            setUrlFocused(false);
+            if (pendingNewTabFocusRef) {
+              pendingNewTabFocusRef.current = false;
+            }
+          }}
           onChange={(e) => setUrlDraft(e.target.value)}
         />
       </form>

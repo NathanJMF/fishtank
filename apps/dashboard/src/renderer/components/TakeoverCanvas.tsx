@@ -22,6 +22,7 @@ export interface TakeoverCanvasProps {
   sessionId: string;
   viewport: Viewport;
   cursor: string;
+  supportsTabs?: boolean;
   selectOpened: TakeoverSelectOpenedPayload | null;
   fileChooserOpened: TakeoverFileChooserOpenedPayload | null;
   frameBus: FrameBus;
@@ -184,6 +185,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   sessionId,
   viewport,
   cursor,
+  supportsTabs = false,
   selectOpened,
   fileChooserOpened,
   frameBus,
@@ -205,6 +207,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   const [multiSelectedValues, setMultiSelectedValues] = useState<string[]>([]);
 
   const heldKeysRef = useRef<Map<string, HeldKeyRecord>>(new Map());
+  const suppressedKeysRef = useRef<Set<string>>(new Set());
   const heldButtonsRef = useRef<Set<RemoteMouseButton>>(new Set());
   const lastRemotePointRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const isComposingRef = useRef<boolean>(false);
@@ -334,6 +337,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
       });
     }
     heldKeysRef.current.clear();
+    suppressedKeysRef.current.clear();
   }, [flushContinuousEvents, onKeyInput, onMouseInput]);
 
   useEffect(() => {
@@ -449,8 +453,24 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
 
     // Block headless-unsafe OS dialog shortcuts locally (Ctrl/Cmd + S / P / O).
     const lowerKey = e.key.toLowerCase();
+    const keyId = e.code || e.key;
     if ((e.ctrlKey || e.metaKey) && (lowerKey === 's' || lowerKey === 'p' || lowerKey === 'o')) {
       e.preventDefault();
+      suppressedKeysRef.current.add(keyId);
+      return;
+    }
+
+    // Suppress multi-tab shortcuts from being forwarded to the remote page when tabs.v1 is enabled.
+    if (
+      supportsTabs &&
+      (((e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (lowerKey === 't' || lowerKey === 'w')) ||
+        (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab'))
+    ) {
+      e.preventDefault();
+      suppressedKeysRef.current.add(keyId);
       return;
     }
 
@@ -470,9 +490,9 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     const printableText = !suppressText && e.key.length === 1 ? e.key : undefined;
     const vk = e.keyCode || e.which || 0;
 
-    heldKeysRef.current.set(e.code || e.key, {
+    heldKeysRef.current.set(keyId, {
       key: e.key,
-      code: e.code || e.key,
+      code: keyId,
       windowsVirtualKeyCode: vk,
       location: e.location,
     });
@@ -480,7 +500,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     onKeyInput({
       action: 'keyDown',
       key: e.key,
-      code: e.code || e.key,
+      code: keyId,
       ...(printableText !== undefined ? { text: printableText } : {}),
       windowsVirtualKeyCode: vk,
       location: e.location,
@@ -495,14 +515,31 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
       return;
     }
 
+    const keyId = e.code || e.key;
+    const lowerKey = e.key.toLowerCase();
+    if (suppressedKeysRef.current.delete(keyId)) {
+      e.preventDefault();
+      return;
+    }
+
+    // Also suppress orphan keyUp for tab shortcut keys whose keyDown was intercepted at window capture.
+    if (
+      supportsTabs &&
+      !heldKeysRef.current.has(keyId) &&
+      (lowerKey === 't' || lowerKey === 'w' || e.key === 'Tab')
+    ) {
+      e.preventDefault();
+      return;
+    }
+
     e.preventDefault();
     const vk = e.keyCode || e.which || 0;
-    heldKeysRef.current.delete(e.code || e.key);
+    heldKeysRef.current.delete(keyId);
 
     onKeyInput({
       action: 'keyUp',
       key: e.key,
-      code: e.code || e.key,
+      code: keyId,
       windowsVirtualKeyCode: vk,
       location: e.location,
       isKeypad: e.location === 3,

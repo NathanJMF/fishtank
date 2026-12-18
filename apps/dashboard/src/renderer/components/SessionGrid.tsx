@@ -138,6 +138,7 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
         return false;
       }
       if (q.length > 0) {
+        const tabTerms = (tile.session.tabs ?? []).flatMap((tab) => [tab.title, tab.url]);
         const haystack = [
           tile.session.title,
           tile.session.url,
@@ -145,6 +146,7 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
           tile.session.sessionId,
           tile.nodeName,
           tile.nodeId,
+          ...tabTerms,
         ]
           .join(' ')
           .toLowerCase();

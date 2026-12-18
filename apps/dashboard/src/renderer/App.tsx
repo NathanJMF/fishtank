@@ -19,6 +19,7 @@ import { NodeManagerModal } from './components/NodeManagerModal.js';
 import { SessionGrid, type SessionStatusFilter } from './components/SessionGrid.js';
 import { TakeoverBar, type BackgroundNeedsHumanItem } from './components/TakeoverBar.js';
 import { TakeoverCanvas } from './components/TakeoverCanvas.js';
+import { TakeoverTabStrip } from './components/TakeoverTabStrip.js';
 import {
   TlsPinDialog,
   type MultiHostLanTlsPin,
@@ -137,12 +138,9 @@ export const App: React.FC<AppProps> = ({
     ? makeTileKey(activeTakeover.nodeId, activeTakeover.sessionId)
     : null;
 
-  // Clear takeover overlays when takeover ends or switches.
-  useEffect(() => {
-    setActiveSelect(null);
-    setActiveFileChooser(null);
-    setTakeoverCursor('default');
-  }, [activeTakeoverKey]);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingNewTabFocusRef = useRef<boolean>(false);
+  const prepareNewTabFocusRef = useRef<(() => void) | null>(null);
 
   // Evict cached FrameBus thumbnails/frames on session close, Keeper fill, privacy mask,
   // or session/node disappearance even when SessionGrid is unmounted during takeover.
@@ -206,6 +204,18 @@ export const App: React.FC<AppProps> = ({
         : null,
     [activeTakeover, activeTakeoverNode],
   );
+
+  const supportsTabs = Boolean(
+    activeTakeoverNode?.nodeInfo?.capabilities.includes('tabs.v1') ||
+      (activeTakeoverSession?.tabs && activeTakeoverSession.tabs.length > 0),
+  );
+
+  // Clear takeover overlays when takeover ends, switches session, or switches active tab.
+  useEffect(() => {
+    setActiveSelect(null);
+    setActiveFileChooser(null);
+    setTakeoverCursor('default');
+  }, [activeTakeoverKey, activeTakeoverSession?.activeTabId]);
 
   const allPendingTls = useMemo<MultiHostPendingTlsApproval[]>(() => {
     const out: MultiHostPendingTlsApproval[] = [];
@@ -393,6 +403,117 @@ export const App: React.FC<AppProps> = ({
     [bridge],
   );
 
+  const handleTabNew = useCallback(() => {
+    if (!bridge || !activeTakeover) return;
+    pendingNewTabFocusRef.current = true;
+    if (prepareNewTabFocusRef.current) {
+      prepareNewTabFocusRef.current();
+    } else {
+      urlInputRef.current?.focus();
+      urlInputRef.current?.select();
+    }
+    void bridge
+      .tabNew(activeTakeover.nodeId, activeTakeover.sessionId, { activate: true })
+      .catch(() => undefined);
+  }, [bridge, activeTakeover]);
+
+  const handleTabSwitch = useCallback(
+    (tabId: string) => {
+      if (!bridge || !activeTakeover) return;
+      void bridge
+        .tabSwitch(activeTakeover.nodeId, activeTakeover.sessionId, tabId)
+        .catch(() => undefined);
+    },
+    [bridge, activeTakeover],
+  );
+
+  const handleTabClose = useCallback(
+    (tabId: string) => {
+      if (!bridge || !activeTakeover) return;
+      void bridge
+        .tabClose(activeTakeover.nodeId, activeTakeover.sessionId, tabId)
+        .catch(() => undefined);
+    },
+    [bridge, activeTakeover],
+  );
+
+  const hasBlockingModal =
+    tlsModalOpen ||
+    nodeManagerOpen ||
+    activeDialogEntry !== null ||
+    activeAuth401Entry !== null;
+
+  // Window-level capture keyboard shortcuts for multi-tab Takeover control.
+  useEffect(() => {
+    if (!activeTakeover || !activeTakeoverSession || !supportsTabs || hasBlockingModal) {
+      return;
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const lowerKey = e.key.toLowerCase();
+      const primaryMod = e.ctrlKey || e.metaKey;
+
+      // Ctrl/Cmd + T -> New Tab + focus URL bar
+      if (primaryMod && !e.altKey && !e.shiftKey && lowerKey === 't') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleTabNew();
+        return;
+      }
+
+      // Ctrl/Cmd + W -> Close active tab
+      if (primaryMod && !e.altKey && !e.shiftKey && lowerKey === 'w') {
+        e.preventDefault();
+        e.stopPropagation();
+        const tabs = activeTakeoverSession.tabs ?? [];
+        const activeTabId =
+          activeTakeoverSession.activeTabId ?? tabs.find((t) => t.active)?.tabId;
+        if (activeTabId) {
+          handleTabClose(activeTabId);
+        }
+        return;
+      }
+
+      // Ctrl + Tab / Ctrl + Shift + Tab -> Cycle next / previous tab
+      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
+        const tabs = activeTakeoverSession.tabs ?? [];
+        if (tabs.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (tabs.length > 1) {
+            const currentIdx = Math.max(
+              0,
+              tabs.findIndex((t) =>
+                activeTakeoverSession.activeTabId !== undefined
+                  ? t.tabId === activeTakeoverSession.activeTabId
+                  : t.active,
+              ),
+            );
+            const delta = e.shiftKey ? -1 : 1;
+            const nextIdx = (currentIdx + delta + tabs.length) % tabs.length;
+            const targetTab = tabs[nextIdx];
+            if (targetTab) {
+              handleTabSwitch(targetTab.tabId);
+            }
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [
+    activeTakeover,
+    activeTakeoverSession,
+    supportsTabs,
+    hasBlockingModal,
+    handleTabNew,
+    handleTabClose,
+    handleTabSwitch,
+  ]);
+
   const handleDecideTls = useCallback(
     async (nodeId: string, decision: TlsPinDecision) => {
       if (!bridge) return;
@@ -500,6 +621,9 @@ export const App: React.FC<AppProps> = ({
           pendingTlsCount={allPendingTls.length}
           activityOpen={drawerOpen}
           backgroundNeedsHuman={backgroundNeedsHuman}
+          urlInputRef={urlInputRef}
+          pendingNewTabFocusRef={pendingNewTabFocusRef}
+          prepareNewTabFocusRef={prepareNewTabFocusRef}
           onBack={() =>
             void bridge?.sendInputNavigate(activeTakeover.nodeId, activeTakeover.sessionId, {
               action: 'back',
@@ -579,34 +703,46 @@ export const App: React.FC<AppProps> = ({
       <div className="ft-body">
         <main className="ft-main">
           {activeTakeover && activeTakeoverSession ? (
-            <TakeoverCanvas
-              nodeId={activeTakeover.nodeId}
-              sessionId={activeTakeover.sessionId}
-              viewport={activeTakeover.viewport}
-              cursor={takeoverCursor}
-              selectOpened={activeSelect}
-              fileChooserOpened={activeFileChooser}
-              frameBus={frameBus}
-              onMouseInput={(event) =>
-                void bridge?.sendInputMouse(activeTakeover.nodeId, activeTakeover.sessionId, event)
-              }
-              onKeyInput={(event) =>
-                void bridge?.sendInputKey(activeTakeover.nodeId, activeTakeover.sessionId, event)
-              }
-              onInsertText={(text) =>
-                void bridge?.sendInputInsertText(
-                  activeTakeover.nodeId,
-                  activeTakeover.sessionId,
-                  text,
-                )
-              }
-              onSelectChoose={(values) => {
-                setActiveSelect(null);
-                void bridge?.selectChoose(activeTakeover.nodeId, activeTakeover.sessionId, values);
-              }}
-              onDismissSelect={() => setActiveSelect(null)}
-              onDismissFileChooser={() => setActiveFileChooser(null)}
-            />
+            <>
+              {supportsTabs && (
+                <TakeoverTabStrip
+                  tabs={activeTakeoverSession.tabs ?? []}
+                  activeTabId={activeTakeoverSession.activeTabId}
+                  onSelectTab={handleTabSwitch}
+                  onCloseTab={handleTabClose}
+                  onNewTab={handleTabNew}
+                />
+              )}
+              <TakeoverCanvas
+                nodeId={activeTakeover.nodeId}
+                sessionId={activeTakeover.sessionId}
+                viewport={activeTakeover.viewport}
+                cursor={takeoverCursor}
+                supportsTabs={supportsTabs}
+                selectOpened={activeSelect}
+                fileChooserOpened={activeFileChooser}
+                frameBus={frameBus}
+                onMouseInput={(event) =>
+                  void bridge?.sendInputMouse(activeTakeover.nodeId, activeTakeover.sessionId, event)
+                }
+                onKeyInput={(event) =>
+                  void bridge?.sendInputKey(activeTakeover.nodeId, activeTakeover.sessionId, event)
+                }
+                onInsertText={(text) =>
+                  void bridge?.sendInputInsertText(
+                    activeTakeover.nodeId,
+                    activeTakeover.sessionId,
+                    text,
+                  )
+                }
+                onSelectChoose={(values) => {
+                  setActiveSelect(null);
+                  void bridge?.selectChoose(activeTakeover.nodeId, activeTakeover.sessionId, values);
+                }}
+                onDismissSelect={() => setActiveSelect(null)}
+                onDismissFileChooser={() => setActiveFileChooser(null)}
+              />
+            </>
           ) : (
             <SessionGrid
               nodes={snapshot.nodes}

@@ -3,7 +3,7 @@ import type { StreamTier } from '@fish/protocol';
 import { NodeCredentialProvider, type SafeStorageAdapter } from '../credential-provider.js';
 import { FishClient, type FishClientFrameEvent } from '../fish-client.js';
 import { MultiNodeHub, makeNodeSessionKey } from '../multi-node-hub.js';
-import { MockFishServer, makeSessionSummary } from './mock-fish-server.js';
+import { MockFishServer, makeSessionSummary, makeTabSummary } from './mock-fish-server.js';
 import { generateEcdsaCert } from './test-certs.js';
 
 const OWNER_TOKEN = `fown_${'2'.repeat(64)}`;
@@ -338,5 +338,130 @@ describe('MultiNodeHub', () => {
       keepViewport: false,
       pause: true,
     });
+  });
+
+  it('preserves session.tabs & activeTabId across snapshots, forwards hub WS tab ops, and coexists with v0.2.2 nodes', async () => {
+    const provider = new NodeCredentialProvider({ safeStorage: mockSafeStorage });
+
+    const certV3 = generateEcdsaCert({ subject: { cn: 'node-v030' }, ipv4Addresses: ['127.0.0.1'] });
+    const tab1 = makeTabSummary({
+      tabId: 'tab_a',
+      index: 0,
+      title: 'Primary Tab',
+      url: 'https://primary.example.com/',
+      active: true,
+    });
+    const tab2 = makeTabSummary({
+      tabId: 'tab_b',
+      index: 1,
+      title: 'Background Tab',
+      url: 'https://bg.example.com/',
+      active: false,
+    });
+    const serverV3 = new MockFishServer({
+      nodeId: 'node-v030',
+      serverCert: certV3,
+      expectedBearerToken: OWNER_TOKEN,
+      initialSessions: [
+        makeSessionSummary({
+          sessionId: 'sess_multi',
+          title: tab1.title,
+          url: tab1.url,
+          origin: tab1.origin,
+          activeTabId: 'tab_a',
+          tabs: [tab1, tab2],
+        }),
+      ],
+    });
+
+    const certV2 = generateEcdsaCert({ subject: { cn: 'node-v022' }, ipv4Addresses: ['127.0.0.1'] });
+    const serverV2 = new MockFishServer({
+      nodeId: 'node-v022',
+      serverCert: certV2,
+      expectedBearerToken: OWNER_TOKEN,
+      legacyV022: true,
+      initialSessions: [makeSessionSummary({ sessionId: 'sess_old' })],
+    });
+
+    servers.push(serverV3, serverV2);
+    await Promise.all([serverV3.start(), serverV2.start()]);
+
+    const makeClient = (nodeId: string, url: string, sha256: string) => {
+      const enc = provider.encryptBearerToken(OWNER_TOKEN);
+      const creds = provider.resolveCredentials(
+        nodeId,
+        { mode: 'safeStorage', encryptedTokenBase64: enc },
+        { layer: 'layer1_static' },
+      );
+      return new FishClient({
+        nodeId,
+        url,
+        layer: 'layer1_static',
+        tls: { mode: 'pinned_sha256', leafSha256: sha256 },
+        credentials: creds,
+      });
+    };
+
+    const clientV3 = makeClient('node-v030', serverV3.url, certV3.sha256);
+    const clientV2 = makeClient('node-v022', serverV2.url, certV2.sha256);
+
+    const hub = new MultiNodeHub();
+    hubs.push(hub);
+    hub.addNode({ name: 'Node v0.3.0', client: clientV3 });
+    hub.addNode({ name: 'Node v0.2.2', client: clientV2 });
+
+    await Promise.all([clientV3.connect(), clientV2.connect()]);
+
+    // Verify welcome snapshot preserves tabs + activeTabId on v0.3.0 and undefined on v0.2.2
+    const snap = hub.getSnapshot();
+    const v3Node = snap.nodes.find((n) => n.nodeId === 'node-v030')!;
+    const v2Node = snap.nodes.find((n) => n.nodeId === 'node-v022')!;
+    expect(v3Node.nodeInfo?.capabilities).toContain('tabs.v1');
+    expect(v3Node.sessions[0]!.activeTabId).toBe('tab_a');
+    expect(v3Node.sessions[0]!.tabs).toHaveLength(2);
+    expect(v2Node.nodeInfo?.capabilities).not.toContain('tabs.v1');
+    expect(v2Node.sessions[0]!.tabs).toBeUndefined();
+
+    // Without active takeover lease, hub.sendTab* returns false
+    expect(hub.sendTabNew('node-v030', 'sess_multi')).toBe(false);
+    expect(hub.sendTabSwitch('node-v030', 'sess_multi', 'tab_b')).toBe(false);
+    expect(hub.sendTabClose('node-v030', 'sess_multi', 'tab_b')).toBe(false);
+
+    // Acquire takeover lease -> hub.sendTab* forwards to FishClient & updates GlobalViewSnapshot
+    await hub.acquireTakeover('node-v030', 'sess_multi');
+
+    expect(hub.sendTabSwitch('node-v030', 'sess_multi', 'tab_b')).toBe(true);
+    await waitForCondition(
+      () =>
+        hub
+          .getSnapshot()
+          .nodes.find((n) => n.nodeId === 'node-v030')
+          ?.sessions[0]?.activeTabId === 'tab_b',
+    );
+
+    expect(hub.sendTabNew('node-v030', 'sess_multi', 'https://third.example.com/', true)).toBe(
+      true,
+    );
+    await waitForCondition(
+      () =>
+        (hub
+          .getSnapshot()
+          .nodes.find((n) => n.nodeId === 'node-v030')
+          ?.sessions[0]?.tabs?.length ?? 0) === 3,
+    );
+
+    const thirdTabId = hub
+      .getSnapshot()
+      .nodes.find((n) => n.nodeId === 'node-v030')!
+      .sessions[0]!.activeTabId!;
+
+    expect(hub.sendTabClose('node-v030', 'sess_multi', thirdTabId)).toBe(true);
+    await waitForCondition(
+      () =>
+        (hub
+          .getSnapshot()
+          .nodes.find((n) => n.nodeId === 'node-v030')
+          ?.sessions[0]?.tabs?.length ?? 0) === 2,
+    );
   });
 });
