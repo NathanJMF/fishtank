@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   RemoteKeyEvent,
   RemoteMouseButton,
@@ -505,9 +505,9 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   const releaseAllHeldInputsRef = useRef(releaseAllHeldInputs);
   releaseAllHeldInputsRef.current = releaseAllHeldInputs;
 
-  // Expose synchronous held-input release so App can flush mouseReleased/keyUp while
-  // the takeover lease is still active (before bridge.releaseTakeover / session switch).
-  useEffect(() => {
+  // Expose synchronous held-input release on commit (like useImperativeHandle) so App can
+  // flush mouseReleased/keyUp while the takeover lease is still active.
+  useLayoutEffect(() => {
     if (!releaseInputsRef) {
       return;
     }

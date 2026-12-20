@@ -377,11 +377,37 @@ export const App: React.FC<AppProps> = ({
   }, [isFocusedView]);
 
   // Clear takeover overlays when takeover ends, switches session, or switches active tab.
+  const focusedActiveTabId = focusedSession?.activeTabId;
+  const prevOverlayContextRef = useRef<{
+    activeTakeoverKey: string | null;
+    focusedKey: string | null;
+    activeTabId: string | undefined;
+  }>({
+    activeTakeoverKey,
+    focusedKey,
+    activeTabId: focusedActiveTabId,
+  });
+
   useEffect(() => {
-    setActiveSelect(null);
-    setActiveFileChooser(null);
-    setTakeoverCursor('default');
-  }, [activeTakeoverKey, focusedKey, focusedSession?.activeTabId]);
+    const prev = prevOverlayContextRef.current;
+    prevOverlayContextRef.current = {
+      activeTakeoverKey,
+      focusedKey,
+      activeTabId: focusedActiveTabId,
+    };
+
+    const takeoverChanged =
+      prev.activeTakeoverKey !== null && prev.activeTakeoverKey !== activeTakeoverKey;
+    const focusedChanged = prev.focusedKey !== null && prev.focusedKey !== focusedKey;
+    const tabChanged =
+      prev.activeTabId !== undefined && prev.activeTabId !== focusedActiveTabId;
+
+    if (takeoverChanged || focusedChanged || tabChanged) {
+      setActiveSelect(null);
+      setActiveFileChooser(null);
+      setTakeoverCursor('default');
+    }
+  }, [activeTakeoverKey, focusedKey, focusedActiveTabId]);
 
   const allPendingTls = useMemo<MultiHostPendingTlsApproval[]>(() => {
     const out: MultiHostPendingTlsApproval[] = [];
