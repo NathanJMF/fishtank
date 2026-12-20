@@ -18,11 +18,16 @@ export interface ImageBitmapLike {
   close(): void;
 }
 
+export interface DecodedFrameSize {
+  readonly width: number;
+  readonly height: number;
+}
+
 export type ImageBitmapDecoder = (blob: Blob) => Promise<ImageBitmapLike>;
 
 export interface FrameCanvasConsumer {
   readonly canvas: HTMLCanvasElement;
-  readonly onFrameRendered?: (frame: InboundFramePacket) => void;
+  readonly onFrameRendered?: (frame: InboundFramePacket, decodedSize: DecodedFrameSize) => void;
   readonly onDecodeError?: (err: unknown, frame: InboundFramePacket) => void;
 }
 
@@ -260,8 +265,10 @@ export class FrameBus {
 
           if (!slot.disposed) {
             const canvas = slot.consumer.canvas;
-            const targetW = bitmap.width > 0 ? bitmap.width : frame.width;
-            const targetH = bitmap.height > 0 ? bitmap.height : frame.height;
+            const targetW =
+              Number.isFinite(bitmap.width) && bitmap.width > 0 ? bitmap.width : frame.width;
+            const targetH =
+              Number.isFinite(bitmap.height) && bitmap.height > 0 ? bitmap.height : frame.height;
             if (targetW > 0 && targetH > 0) {
               if (canvas.width !== targetW || canvas.height !== targetH) {
                 canvas.width = targetW;
@@ -272,7 +279,7 @@ export class FrameBus {
                 ctx.drawImage(bitmap as unknown as CanvasImageSource, 0, 0, targetW, targetH);
               }
             }
-            slot.consumer.onFrameRendered?.(frame);
+            slot.consumer.onFrameRendered?.(frame, { width: targetW, height: targetH });
           }
         }
       } catch (err) {

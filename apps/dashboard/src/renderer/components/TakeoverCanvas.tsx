@@ -8,7 +8,7 @@ import type {
   TakeoverSelectOpenedPayload,
   Viewport,
 } from '@fish/protocol';
-import { makeTileKey, type FrameBus } from '../frame-bus.js';
+import { makeTileKey, type DecodedFrameSize, type FrameBus } from '../frame-bus.js';
 import type { AgentPointerStateEntry } from '../agent-pointer-state.js';
 import { AgentCursorOverlay } from './AgentCursorOverlay.js';
 
@@ -51,6 +51,58 @@ const MOD_META = 4;
 const MOD_SHIFT = 8;
 
 const MOUSE_COALESCE_INTERVAL_MS = 16; // 60 Hz client-side coalescing
+const ASPECT_DIVERGENCE_TOLERANCE = 0.01; // 1% relative aspect ratio tolerance
+
+/**
+ * Reconciles the declared binary header viewport against the actual decoded JPEG bitmap
+ * dimensions. If the bitmap's aspect ratio diverges by more than 1% from the header viewport
+ * (e.g., an older/clamped Windows Fish node sending a 1280x752 or 960x564 JPEG tagged 1280x800),
+ * returns proportionally reconciled bounds that never exceed the header dimensions so `<canvas>`
+ * renders without stretching and pointer clicks map 1:1 to visible pixels.
+ */
+export function reconcileEffectiveViewport(
+  headerViewport: Viewport,
+  decodedSize: DecodedFrameSize | null | undefined,
+): Viewport {
+  if (
+    !decodedSize ||
+    !Number.isFinite(headerViewport.width) ||
+    !Number.isFinite(headerViewport.height) ||
+    headerViewport.width <= 0 ||
+    headerViewport.height <= 0 ||
+    !Number.isFinite(decodedSize.width) ||
+    !Number.isFinite(decodedSize.height) ||
+    decodedSize.width <= 0 ||
+    decodedSize.height <= 0
+  ) {
+    return headerViewport;
+  }
+
+  const headerW = headerViewport.width;
+  const headerH = headerViewport.height;
+  const decodedW = decodedSize.width;
+  const decodedH = decodedSize.height;
+
+  const headerAspect = headerW / headerH;
+  const decodedAspect = decodedW / decodedH;
+  const relDivergence = Math.abs(decodedAspect - headerAspect) / headerAspect;
+
+  if (relDivergence <= ASPECT_DIVERGENCE_TOLERANCE) {
+    return headerViewport;
+  }
+
+  if (decodedAspect > headerAspect) {
+    return {
+      width: headerW,
+      height: Math.min(headerH, Math.max(1, Math.round(headerW * (decodedH / decodedW)))),
+    };
+  }
+
+  return {
+    width: Math.min(headerW, Math.max(1, Math.round(headerH * (decodedW / decodedH)))),
+    height: headerH,
+  };
+}
 
 /**
  * Computes letterboxed draw rect inside `containerW x containerH` preserving the exact
@@ -228,6 +280,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     width: viewport.width,
     height: viewport.height,
   }));
+  const [decodedFrameSize, setDecodedFrameSize] = useState<DecodedFrameSize | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
   const [multiSelectedValues, setMultiSelectedValues] = useState<string[]>([]);
 
@@ -315,6 +368,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   useEffect(() => {
     hasLiveFrameViewportRef.current = false;
     setHasFrame(false);
+    setDecodedFrameSize(null);
     const seed = viewportPropRef.current;
     setFrameViewport((prev) =>
       prev.width === seed.width && prev.height === seed.height
@@ -336,9 +390,16 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
 
     return frameBus.subscribe(tileKey, {
       canvas,
-      onFrameRendered: (frame) => {
+      onFrameRendered: (frame, decodedSize) => {
         hasPaintedFrameRef.current = true;
         setHasFrame(true);
+        if (decodedSize.width > 0 && decodedSize.height > 0) {
+          setDecodedFrameSize((prev) =>
+            prev && prev.width === decodedSize.width && prev.height === decodedSize.height
+              ? prev
+              : { width: decodedSize.width, height: decodedSize.height },
+          );
+        }
         if (frame.width > 0 && frame.height > 0) {
           hasLiveFrameViewportRef.current = true;
           setFrameViewport((prev) =>
@@ -356,6 +417,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     if (privacyMasked) {
       hasLiveFrameViewportRef.current = false;
       setHasFrame(false);
+      setDecodedFrameSize(null);
       frameBus.clearSession(tileKey);
     }
   }, [frameBus, privacyMasked, tileKey]);
@@ -492,15 +554,25 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     isWatchModeRef.current = isWatchMode;
   });
 
+  const effectiveViewport = useMemo(
+    () => reconcileEffectiveViewport(frameViewport, decodedFrameSize),
+    [frameViewport, decodedFrameSize],
+  );
+
   const letterbox = useMemo(
     () =>
       computeLetterboxMetrics(
         containerSize.width,
         containerSize.height,
-        frameViewport.width,
-        frameViewport.height,
+        effectiveViewport.width,
+        effectiveViewport.height,
       ),
-    [containerSize.width, containerSize.height, frameViewport.width, frameViewport.height],
+    [
+      containerSize.width,
+      containerSize.height,
+      effectiveViewport.width,
+      effectiveViewport.height,
+    ],
   );
 
   const mapPointer = useCallback(
@@ -508,7 +580,12 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
       const canvas = canvasRef.current;
       const canvasRect = canvas?.getBoundingClientRect();
       if (canvasRect && canvasRect.width > 0 && canvasRect.height > 0) {
-        const pt = mapClientPointToRemoteViewport(clientX, clientY, canvasRect, frameViewport);
+        const pt = mapClientPointToRemoteViewport(
+          clientX,
+          clientY,
+          canvasRect,
+          effectiveViewport,
+        );
         lastRemotePointRef.current = pt;
         return pt;
       }
@@ -524,17 +601,17 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
               height: el && el.clientHeight > 0 ? el.clientHeight : shellRect.height,
             }
           : { left: 0, top: 0, width: containerSize.width, height: containerSize.height };
-      const pt = mapClientPointToRemoteViewport(clientX, clientY, rect, frameViewport);
+      const pt = mapClientPointToRemoteViewport(clientX, clientY, rect, effectiveViewport);
       lastRemotePointRef.current = pt;
       return pt;
     },
-    [containerSize.width, containerSize.height, frameViewport, shellRef],
+    [containerSize.width, containerSize.height, effectiveViewport, shellRef],
   );
 
   const mapPointerRef = useRef(mapPointer);
   mapPointerRef.current = mapPointer;
-  const frameViewportRef = useRef(frameViewport);
-  frameViewportRef.current = frameViewport;
+  const effectiveViewportRef = useRef(effectiveViewport);
+  effectiveViewportRef.current = effectiveViewport;
 
   // Attach a non-passive wheel listener so e.preventDefault() works without Chromium warnings.
   useEffect(() => {
@@ -553,7 +630,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
         e.deltaX,
         e.deltaY,
         e.deltaMode,
-        frameViewportRef.current.height,
+        effectiveViewportRef.current.height,
       );
       const existing = pendingWheelRef.current;
 
@@ -840,8 +917,8 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
         variant="watch"
         containerWidth={containerSize.width}
         containerHeight={containerSize.height}
-        contentWidth={hasFrame ? frameViewport.width : undefined}
-        contentHeight={hasFrame ? frameViewport.height : undefined}
+        contentWidth={hasFrame ? effectiveViewport.width : undefined}
+        contentHeight={hasFrame ? effectiveViewport.height : undefined}
         activeTabId={activeTabId}
         hidden={
           !isWatchMode ||

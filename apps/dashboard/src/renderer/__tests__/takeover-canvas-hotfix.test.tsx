@@ -2,10 +2,15 @@
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { SessionSummary } from '@fish/protocol';
+import type { AgentPointerPayload, SessionSummary } from '@fish/protocol';
 import type { GlobalViewSnapshot, NodeStateSnapshot } from '@fishtank/node-client';
-import type { FishtankDashboardBridgeApi, InboundFramePacket } from '../../preload/types.js';
+import type {
+  AgentPointerEvent,
+  FishtankDashboardBridgeApi,
+  InboundFramePacket,
+} from '../../preload/types.js';
 import { App } from '../App.js';
+import { reconcileEffectiveViewport } from '../components/TakeoverCanvas.js';
 import { FrameBus, type ImageBitmapLike, type MessagePortLike } from '../frame-bus.js';
 
 afterEach(() => {
@@ -115,6 +120,7 @@ function createTestBridge(initialSnapshot: GlobalViewSnapshot) {
   let cursorCb:
     | ((evt: { nodeId: string; cursor: { sessionId: string; cursor: string } }) => void)
     | null = null;
+  let pointerCb: ((evt: AgentPointerEvent) => void) | null = null;
 
   const bridge: FishtankDashboardBridgeApi = {
     getSnapshot: vi.fn(async () => initialSnapshot),
@@ -196,6 +202,12 @@ function createTestBridge(initialSnapshot: GlobalViewSnapshot) {
         cursorCb = null;
       };
     },
+    onAgentPointer: (cb) => {
+      pointerCb = cb;
+      return () => {
+        pointerCb = null;
+      };
+    },
     onSelectOpened: () => () => undefined,
     onFileChooserOpened: () => () => undefined,
     onTakeoverRevoked: () => () => undefined,
@@ -207,6 +219,8 @@ function createTestBridge(initialSnapshot: GlobalViewSnapshot) {
     emitState: (snap: GlobalViewSnapshot) => stateCb?.(snap),
     emitCursor: (nodeId: string, sessionId: string, cursor: string) =>
       cursorCb?.({ nodeId, cursor: { sessionId, cursor } }),
+    emitPointer: (nodeId: string, pointer: AgentPointerPayload) =>
+      pointerCb?.({ nodeId, pointer }),
   };
 }
 
@@ -783,6 +797,287 @@ describe('Fishtank v0.4.1 Takeover Blank-Canvas & Input-Control Hotfix', () => {
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+
+    frameBus.dispose();
+  });
+});
+
+describe('Fishtank v0.4.2 Decoded-Bitmap Aspect Reconciliation & Anti-Stretch Click Guard', () => {
+  it('reconcileEffectiveViewport preserves header within 1% tolerance and reconciles wider/narrower clamped bitmaps proportionally', () => {
+    const header = { width: 1280, height: 800 };
+
+    // Exact match and proportional downscale (<= 1% divergence) -> unchanged header viewport.
+    expect(reconcileEffectiveViewport(header, { width: 1280, height: 800 })).toEqual({
+      width: 1280,
+      height: 800,
+    });
+    expect(reconcileEffectiveViewport(header, { width: 960, height: 600 })).toEqual({
+      width: 1280,
+      height: 800,
+    });
+    expect(reconcileEffectiveViewport(header, { width: 640, height: 401 })).toEqual({
+      width: 1280,
+      height: 800,
+    });
+
+    // Windows 48px-clamped frames (wider/shorter bitmap tagged 1280x800) -> 1280x752!
+    expect(reconcileEffectiveViewport(header, { width: 1280, height: 752 })).toEqual({
+      width: 1280,
+      height: 752,
+    });
+    expect(reconcileEffectiveViewport(header, { width: 960, height: 564 })).toEqual({
+      width: 1280,
+      height: 752,
+    });
+
+    // Narrower/taller clamped frames -> proportionally narrowed width within header height!
+    expect(reconcileEffectiveViewport(header, { width: 1000, height: 800 })).toEqual({
+      width: 1000,
+      height: 800,
+    });
+    expect(reconcileEffectiveViewport(header, { width: 750, height: 600 })).toEqual({
+      width: 1000,
+      height: 800,
+    });
+
+    // Null/undefined/invalid inputs safely fall back to header viewport.
+    expect(reconcileEffectiveViewport(header, null)).toEqual(header);
+    expect(reconcileEffectiveViewport(header, undefined)).toEqual(header);
+    expect(reconcileEffectiveViewport(header, { width: 0, height: 752 })).toEqual(header);
+    expect(reconcileEffectiveViewport(header, { width: 1280, height: Number.NaN })).toEqual(header);
+  });
+
+  it('renders a 1280x752 bitmap with 1280x800 header at 1280:752 CSS aspect, maps bottom-edge clicks to y=752, aligns AgentCursorOverlay, preserves canvas pixels, and resets on session switch', async () => {
+    const drawImageSpy = vi.fn();
+    const clearRectSpy = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage: drawImageSpy,
+      clearRect: clearRectSpy,
+    } as unknown as CanvasRenderingContext2D);
+
+    let nextBitmapSize = { width: 1280, height: 752 };
+    const frameBus = new FrameBus({
+      autoListenWindow: false,
+      decodeImageBitmap: async () =>
+        ({
+          width: nextBitmapSize.width,
+          height: nextBitmapSize.height,
+          close: vi.fn(),
+        }) satisfies ImageBitmapLike,
+    });
+    const { port, deliver } = createFakePort();
+    frameBus.attachPort(port);
+
+    const initialSnapshot: GlobalViewSnapshot = {
+      nodes: [
+        makeNode({
+          sessions: [
+            makeSession({ sessionId: 'sess-1', state: 'human_control', activeTabId: 'tab_01' }),
+            makeSession({ sessionId: 'sess-2', title: 'Fresh Session', state: 'working' }),
+          ],
+        }),
+      ],
+      activity: [],
+      activeTakeover: {
+        nodeId: 'node-alpha',
+        sessionId: 'sess-1',
+        leaseId: 'lease-1',
+        takeoverId: 'tk-1',
+        controlEpoch: 2,
+        leaseExpiresAt: '2026-01-01T00:05:00.000Z',
+        viewport: { width: 1280, height: 800 },
+      },
+      updatedAt: '2026-01-01T00:00:01.000Z',
+    };
+
+    const { bridge, emitState, emitPointer } = createTestBridge(initialSnapshot);
+    render(<App bridge={bridge} frameBus={frameBus} />);
+
+    const shell = await screen.findByTestId('takeover-canvas-shell');
+    const canvas = screen.getByTestId('takeover-canvas') as HTMLCanvasElement;
+
+    // Mock 1280x800 container dimensions on shell.
+    Object.defineProperty(shell, 'clientWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(shell, 'clientHeight', { configurable: true, value: 800 });
+    vi.spyOn(shell, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 1280,
+      bottom: 800,
+      width: 1280,
+      height: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+
+    // React must still never bind HTML width/height attributes on <canvas>.
+    expect(canvas.hasAttribute('width')).toBe(false);
+    expect(canvas.hasAttribute('height')).toBe(false);
+
+    // Deliver clamped 1280x752 bitmap with 1280x800 binary header.
+    await act(async () => {
+      deliver({
+        nodeId: 'node-alpha',
+        sessionId: 'sess-1',
+        seq: 1,
+        width: 1280,
+        height: 800,
+        flags: 0,
+        jpegBytes: new Uint8Array([0xff, 0xd8, 0x01]),
+      });
+    });
+
+    // Canvas CSS letterbox MUST match 1280:752 (zero vertical stretch: 1280x752 centered with top=24px).
+    await waitFor(() => {
+      expect(canvas.style.width).toBe('1280px');
+      expect(canvas.style.height).toBe('752px');
+      expect(canvas.style.left).toBe('0px');
+      expect(canvas.style.top).toBe('24px');
+    });
+    expect(canvas.width).toBe(1280);
+    expect(canvas.height).toBe(752);
+
+    // Mock canvas bounding rect matching the reconciled CSS letterbox (left=0, top=24, width=1280, height=752).
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 24,
+      right: 1280,
+      bottom: 776,
+      width: 1280,
+      height: 752,
+      x: 0,
+      y: 24,
+      toJSON: () => ({}),
+    });
+
+    // Bottom edge click (clientY = 24 + 752 = 776) MUST map to y = 752 (NOT y = 800)!
+    fireEvent.mouseDown(canvas, { button: 0, buttons: 1, clientX: 640, clientY: 776 });
+    expect(bridge.sendInputMouse).toHaveBeenLastCalledWith(
+      'node-alpha',
+      'sess-1',
+      expect.objectContaining({ action: 'mousePressed', x: 640, y: 752 }),
+    );
+
+    // Center click (clientY = 24 + 376 = 400) maps cleanly to y = 376.
+    fireEvent.mouseUp(canvas, { button: 0, buttons: 0, clientX: 640, clientY: 400 });
+    expect(bridge.sendInputMouse).toHaveBeenLastCalledWith(
+      'node-alpha',
+      'sess-1',
+      expect.objectContaining({ action: 'mouseReleased', x: 640, y: 376 }),
+    );
+
+    // Routine re-renders must still never wipe <canvas> backing pixels or bind width/height attributes.
+    const setAttrSpy = vi.spyOn(canvas, 'setAttribute');
+    act(() => {
+      emitState({
+        ...initialSnapshot,
+        updatedAt: '2026-01-01T00:00:05.000Z',
+      });
+    });
+    expect(
+      setAttrSpy.mock.calls.filter(([name]) => name === 'width' || name === 'height'),
+    ).toHaveLength(0);
+    expect(canvas.width).toBe(1280);
+    expect(canvas.height).toBe(752);
+
+    // Switch to Watch mode on sess-1 and verify AgentCursorOverlay aligns 1:1 with reconciled 1280x752 canvas.
+    fireEvent.click(screen.getByTestId('takeover-handback-btn'));
+    act(() => {
+      emitState({
+        nodes: [
+          makeNode({
+            sessions: [
+              makeSession({ sessionId: 'sess-1', state: 'working', activeTabId: 'tab_01' }),
+              makeSession({ sessionId: 'sess-2', title: 'Fresh Session', state: 'working' }),
+            ],
+          }),
+        ],
+        activity: [],
+        activeTakeover: null,
+        updatedAt: '2026-01-01T00:00:06.000Z',
+      });
+    });
+
+    // Re-enter Watch on sess-1 if App returned to grid (App returns to grid when watchedSession was null).
+    if (!screen.queryByTestId('takeover-canvas-shell')) {
+      fireEvent.click(await screen.findByTestId('tile-viewport-node-alpha:sess-1'));
+    }
+    const watchShell = await screen.findByTestId('takeover-canvas-shell');
+    const watchCanvas = screen.getByTestId('takeover-canvas') as HTMLCanvasElement;
+    Object.defineProperty(watchShell, 'clientWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(watchShell, 'clientHeight', { configurable: true, value: 800 });
+    vi.spyOn(watchShell, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 1280,
+      bottom: 800,
+      width: 1280,
+      height: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+
+    await waitFor(() => {
+      expect(watchCanvas.style.height).toBe('752px');
+      expect(watchCanvas.style.top).toBe('24px');
+    });
+
+    act(() => {
+      emitPointer('node-alpha', {
+        sessionId: 'sess-1',
+        tabId: 'tab_01',
+        x: 640,
+        y: 752,
+        viewportWidth: 1280,
+        viewportHeight: 752,
+        action: 'click',
+        ts: Date.now(),
+      });
+    });
+
+    const cursorActor = await screen.findByTestId('watch-agent-cursor-actor');
+    // Bottom edge (y=752 of 752) aligns to top=24 + height=752 = 776px!
+    expect(cursorActor.style.transform).toBe('translate3d(640px, 776px, 0)');
+
+    // Session switch (sess-1 -> sess-2) MUST reset decodedFrameSize so sess-2 starts cleanly at 1280x800!
+    nextBitmapSize = { width: 1280, height: 800 };
+    act(() => {
+      emitState({
+        nodes: [
+          makeNode({
+            sessions: [
+              makeSession({ sessionId: 'sess-1', state: 'working' }),
+              makeSession({ sessionId: 'sess-2', title: 'Fresh Session', state: 'human_control' }),
+            ],
+          }),
+        ],
+        activity: [],
+        activeTakeover: {
+          nodeId: 'node-alpha',
+          sessionId: 'sess-2',
+          leaseId: 'lease-2',
+          takeoverId: 'tk-2',
+          controlEpoch: 3,
+          leaseExpiresAt: '2026-01-01T00:10:00.000Z',
+          viewport: { width: 1280, height: 800 },
+        },
+        updatedAt: '2026-01-01T00:00:10.000Z',
+      });
+    });
+
+    await waitFor(() => {
+      expect(watchCanvas.style.width).toBe('1280px');
+      expect(watchCanvas.style.height).toBe('800px');
+      expect(watchCanvas.style.top).toBe('0px');
+    });
 
     frameBus.dispose();
   });

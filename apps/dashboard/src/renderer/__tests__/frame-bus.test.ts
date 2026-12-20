@@ -314,4 +314,81 @@ describe('FrameBus', () => {
     });
     sub3();
   });
+
+  it('passes decoded bitmap dimensions to onFrameRendered even when bitmap aspect differs from packet header', async () => {
+    const bitmaps: ImageBitmapLike[] = [
+      { width: 1280, height: 752, close: vi.fn() },
+      { width: 0, height: 0, close: vi.fn() },
+    ];
+    let idx = 0;
+
+    const bus = new FrameBus({
+      autoListenWindow: false,
+      decodeImageBitmap: async () => bitmaps[idx++]!,
+    });
+    const { port, deliver } = createFakePort();
+    bus.attachPort(port);
+
+    const { canvas } = createCanvasWithMockContext();
+    const observed: Array<{ headerW: number; headerH: number; decodedW: number; decodedH: number }> =
+      [];
+
+    bus.subscribe(makeTileKey('node-alpha', 'sess-aspect'), {
+      canvas,
+      onFrameRendered: (frame, decodedSize) => {
+        observed.push({
+          headerW: frame.width,
+          headerH: frame.height,
+          decodedW: decodedSize.width,
+          decodedH: decodedSize.height,
+        });
+      },
+    });
+
+    // 1. Clamped 1280x752 JPEG arriving with 1280x800 header.
+    deliver({
+      nodeId: 'node-alpha',
+      sessionId: 'sess-aspect',
+      seq: 1,
+      width: 1280,
+      height: 800,
+      flags: 0,
+      jpegBytes: new Uint8Array([0xff, 0xd8, 0x01]),
+    });
+
+    await vi.waitFor(() => {
+      expect(observed).toHaveLength(1);
+    });
+    expect(observed[0]).toEqual({
+      headerW: 1280,
+      headerH: 800,
+      decodedW: 1280,
+      decodedH: 752,
+    });
+    expect(canvas.width).toBe(1280);
+    expect(canvas.height).toBe(752);
+
+    // 2. Zero-sized bitmap falls back cleanly to packet header dimensions.
+    deliver({
+      nodeId: 'node-alpha',
+      sessionId: 'sess-aspect',
+      seq: 2,
+      width: 1280,
+      height: 800,
+      flags: 0,
+      jpegBytes: new Uint8Array([0xff, 0xd8, 0x02]),
+    });
+
+    await vi.waitFor(() => {
+      expect(observed).toHaveLength(2);
+    });
+    expect(observed[1]).toEqual({
+      headerW: 1280,
+      headerH: 800,
+      decodedW: 1280,
+      decodedH: 800,
+    });
+
+    bus.dispose();
+  });
 });

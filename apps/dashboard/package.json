@@ -1,6 +1,6 @@
 {
   "name": "@fishtank/dashboard",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "description": "Fishtank Owner Global View Electron desktop dashboard for remote Fish browser nodes",
   "homepage": "https://example.invalid/fishtank",

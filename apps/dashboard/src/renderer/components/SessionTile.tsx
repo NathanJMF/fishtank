@@ -114,10 +114,16 @@ export const SessionTile: React.FC<SessionTileProps> = ({
 
     return frameBus.subscribe(tileKey, {
       canvas,
-      onFrameRendered: (frame) => {
+      onFrameRendered: (frame, decodedSize) => {
         setHasFrame(true);
-        const nextW = canvas.width > 0 ? canvas.width : frame.width;
-        const nextH = canvas.height > 0 ? canvas.height : frame.height;
+        const nextW =
+          decodedSize.width > 0 ? decodedSize.width : canvas.width > 0 ? canvas.width : frame.width;
+        const nextH =
+          decodedSize.height > 0
+            ? decodedSize.height
+            : canvas.height > 0
+              ? canvas.height
+              : frame.height;
         if (nextW > 0 && nextH > 0) {
           setFrameSize((prev) =>
             prev && prev.width === nextW && prev.height === nextH

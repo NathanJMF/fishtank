@@ -1,7 +1,7 @@
 {
   "name": "fishtank",
   "private": true,
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Owner Global View desktop dashboard for aggregating remote Fish browser nodes",
   "engines": {
     "node": ">=20.0.0"
