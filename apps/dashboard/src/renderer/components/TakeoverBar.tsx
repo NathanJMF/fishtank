@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { SessionSummary } from '@fish/protocol';
+import { extractDisplayUrlParts, getCleanPaneTitle } from '../pane-sorting.js';
+import { TakeoverTabStrip } from './TakeoverTabStrip.js';
 
 function normalizeDisplayUrl(url: string | undefined): string {
   if (!url || url === 'about:blank') {
@@ -11,13 +13,13 @@ function normalizeDisplayUrl(url: string | undefined): string {
 function formatSessionState(state: SessionSummary['state']): string {
   switch (state) {
     case 'working':
-      return 'Working';
+      return 'Agent active';
     case 'keeper_fill':
-      return 'Keeper Fill';
+      return 'Keeper sign-in';
     case 'needs_human':
-      return 'Needs Human';
+      return 'Needs input';
     case 'human_control':
-      return 'Human Control';
+      return 'In control';
     case 'paused':
       return 'Paused';
     case 'closed':
@@ -39,12 +41,15 @@ export interface TakeoverBarProps {
   nodeId: string;
   nodeName: string;
   session: SessionSummary;
+  supportsTabs: boolean;
   privacyMasked?: boolean;
   pendingTlsCount: number;
   activityOpen: boolean;
   isFullscreen: boolean;
   showAgentCursor?: boolean;
   backgroundNeedsHuman: readonly BackgroundNeedsHumanItem[];
+  switcherOpen?: boolean;
+  onSwitcherOpenChange?: (open: boolean) => void;
   urlInputRef?: React.RefObject<HTMLInputElement | null>;
   pendingNewTabFocusRef?: React.MutableRefObject<boolean>;
   prepareNewTabFocusRef?: React.MutableRefObject<(() => void) | null>;
@@ -55,6 +60,9 @@ export interface TakeoverBarProps {
   onForward: () => void;
   onReload: () => void;
   onNavigateGoto: (url: string) => void;
+  onSelectTab: (tabId: string) => void;
+  onCloseTab: (tabId: string) => void;
+  onNewTab: () => void;
   onSwitchToNeedsHuman: (nodeId: string, sessionId: string) => void;
   onOpenTlsPins: () => void;
   onToggleActivity: () => void;
@@ -68,12 +76,15 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
   nodeId,
   nodeName,
   session,
+  supportsTabs,
   privacyMasked = false,
   pendingTlsCount,
   activityOpen,
   isFullscreen,
   showAgentCursor = true,
   backgroundNeedsHuman,
+  switcherOpen: controlledSwitcherOpen,
+  onSwitcherOpenChange,
   urlInputRef: externalUrlInputRef,
   pendingNewTabFocusRef,
   prepareNewTabFocusRef,
@@ -84,6 +95,9 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
   onForward,
   onReload,
   onNavigateGoto,
+  onSelectTab,
+  onCloseTab,
+  onNewTab,
   onSwitchToNeedsHuman,
   onOpenTlsPins,
   onToggleActivity,
@@ -98,7 +112,17 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
   const [urlDraft, setUrlDraft] = useState(() => normalizeDisplayUrl(session.url));
   const [urlFocused, setUrlFocused] = useState(false);
   const [humanNote, setHumanNote] = useState('');
-  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [uncontrolledSwitcherOpen, setUncontrolledSwitcherOpen] = useState(false);
+  const switcherOpen = controlledSwitcherOpen ?? uncontrolledSwitcherOpen;
+  const setSwitcherOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(switcherOpen) : next;
+    if (onSwitcherOpenChange) {
+      onSwitcherOpenChange(resolved);
+    } else {
+      setUncontrolledSwitcherOpen(resolved);
+    }
+  };
+  const switcherWrapRef = useRef<HTMLDivElement | null>(null);
 
   const prevSessionIdRef = useRef<string>(session.sessionId);
   const prevActiveTabIdRef = useRef<string | undefined>(session.activeTabId);
@@ -175,6 +199,32 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
     }
   }, [backgroundNeedsHuman.length]);
 
+  // Reset handback draft note whenever session changes or exiting Takeover mode.
+  useEffect(() => {
+    setHumanNote('');
+  }, [session.sessionId, isWatchMode]);
+
+  // Dismiss background needs-human dropdown on outside click.
+  useEffect(() => {
+    if (!switcherOpen) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (switcherWrapRef.current && target && !switcherWrapRef.current.contains(target)) {
+        if (onSwitcherOpenChange) {
+          onSwitcherOpenChange(false);
+        } else {
+          setUncontrolledSwitcherOpen(false);
+        }
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+    };
+  }, [switcherOpen, onSwitcherOpenChange]);
+
   const handleUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (isWatchMode) {
@@ -201,284 +251,412 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
     ) ?? undefined;
 
   const trimmedNote = humanNote.trim() || undefined;
-  const blockedCount = session.adblockBlockedCount ?? 0;
+  const urlParts = extractDisplayUrlParts(session.url);
+  const cleanTitle = getCleanPaneTitle(session);
+
+  const whisperToneClass = !isWatchMode
+    ? 'is-takeover'
+    : session.state === 'needs_human'
+      ? 'is-attention'
+      : session.state === 'paused' || session.state === 'idle'
+        ? 'is-muted'
+        : '';
+
+  const whisperDotClass = !isWatchMode
+    ? 'ft-dot-blue'
+    : session.state === 'needs_human'
+      ? 'ft-dot-amber'
+      : session.state === 'keeper_fill' || privacyMasked
+        ? 'ft-dot-violet'
+        : session.state === 'paused'
+          ? 'ft-dot-slate'
+          : 'ft-dot-emerald';
 
   return (
     <header
-      className={`ft-takeover-bar ${isWatchMode ? 'is-watch-mode' : 'is-takeover-mode'}`}
+      className={`ft-crystal-chrome ${isWatchMode ? 'is-watch-mode' : 'is-takeover-mode'}`}
       data-testid="takeover-bar"
       data-mode={mode}
     >
-      <div className="ft-takeover-nav">
-        <button
-          type="button"
-          className="ft-btn ft-btn-sm"
-          data-testid="back-to-grid-btn"
-          title={isWatchMode ? 'Back to Grid (Esc)' : 'Release takeover and return to Grid'}
-          onClick={onBackToGrid}
-        >
-          ← Grid
-        </button>
-
-        {!isWatchMode && (
-          <>
-            <button
-              type="button"
-              className="ft-icon-btn"
-              aria-label="Back"
-              title="Back"
-              disabled={activeTab?.canGoBack === false}
-              onClick={onBack}
-            >
-              ←
-            </button>
-            <button
-              type="button"
-              className="ft-icon-btn"
-              aria-label="Forward"
-              title="Forward"
-              disabled={activeTab?.canGoForward === false}
-              onClick={onForward}
-            >
-              →
-            </button>
-            <button
-              type="button"
-              className="ft-icon-btn"
-              aria-label="Reload"
-              title="Reload"
-              onClick={onReload}
-            >
-              ↻
-            </button>
-          </>
-        )}
-
-        <span className="ft-mini-chip ft-mini-chip-node" title={`Node ID: ${nodeId}`}>
-          {nodeName}
-        </span>
-
-        {isWatchMode ? (
-          <>
-            <span
-              className="ft-badge ft-badge-watching"
-              data-testid="focused-mode-badge"
-              title="Read-only observe mode — agent runs uninterrupted"
-            >
-              Watching
-            </span>
-            <span
-              className={`ft-badge ft-badge-${session.state}`}
-              data-testid="focused-session-state"
-            >
-              {formatSessionState(session.state)}
-            </span>
-          </>
-        ) : (
-          <span
-            className={`ft-badge ft-badge-${session.state}`}
-            data-testid="focused-mode-badge"
+      {/* Row 1: Slim Translucent Tab Strip + Watching/Control Whisper */}
+      <div className="ft-crystal-tab-row">
+        <div className="ft-crystal-tab-left">
+          <button
+            type="button"
+            className="ft-back-pill"
+            data-testid="back-to-grid-btn"
+            title={isWatchMode ? 'Back to Panes (Esc)' : 'Release takeover and return to Panes'}
+            onClick={onBackToGrid}
           >
-            {formatSessionState(session.state)}
-          </span>
-        )}
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M10 3.5L5.5 8L10 12.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            Panes
+          </button>
 
-        {blockedCount > 0 && (
-          <span
-            className="ft-mini-chip ft-mini-chip-adblock"
-            data-testid="takeover-adblock-count"
-          >
-            Blocked: {blockedCount}
+          <span className="ft-divider-v" aria-hidden="true" />
+
+          {supportsTabs ? (
+            <TakeoverTabStrip
+              tabs={session.tabs ?? []}
+              activeTabId={session.activeTabId}
+              readOnly={isWatchMode}
+              onSelectTab={onSelectTab}
+              onCloseTab={onCloseTab}
+              onNewTab={onNewTab}
+            />
+          ) : (
+            <div className="ft-single-pane-title" title={`${cleanTitle} · ${nodeName} (${nodeId})`}>
+              <span className={`ft-dot ${whisperDotClass}`} aria-hidden="true" />
+              <span className="ft-tab-title">{cleanTitle}</span>
+            </div>
+          )}
+        </div>
+
+        <div className={`ft-status-whisper ${whisperToneClass}`} title={`Node: ${nodeName}`}>
+          <span className={`ft-dot ${whisperDotClass}`} aria-hidden="true" />
+          <span data-testid="focused-mode-badge">
+            {isWatchMode ? 'Watching' : 'In Control'}
           </span>
-        )}
+          {isWatchMode && (
+            <>
+              <span aria-hidden="true" style={{ opacity: 0.45 }}>
+                ·
+              </span>
+              <span data-testid="focused-session-state">{formatSessionState(session.state)}</span>
+            </>
+          )}
+        </div>
       </div>
 
-      <form className="ft-takeover-url-form" onSubmit={handleUrlSubmit}>
-        {isWatchMode ? (
-          <input
-            type="text"
-            readOnly
-            className="ft-takeover-url-input is-readonly"
-            aria-label="Watched session URL (read-only)"
-            data-testid="watch-url-input"
-            value={session.url || 'about:blank'}
-          />
-        ) : (
-          <input
-            ref={urlInputRef}
-            type="text"
-            className="ft-takeover-url-input"
-            aria-label="Takeover URL bar"
-            placeholder="Enter URL…"
-            data-testid="takeover-url-input"
-            value={urlDraft}
-            onFocus={() => setUrlFocused(true)}
-            onBlur={() => {
-              setUrlFocused(false);
-              if (pendingNewTabFocusRef) {
-                pendingNewTabFocusRef.current = false;
-              }
-            }}
-            onChange={(e) => setUrlDraft(e.target.value)}
-          />
-        )}
-      </form>
+      {/* Row 2: Nav Controls + Centered Safari/Arc Domain Pill + Crisp Right Actions */}
+      <div className="ft-crystal-toolbar-row">
+        <div className="ft-nav-controls">
+          <button
+            type="button"
+            className="ft-nav-icon"
+            aria-label="Back"
+            title="Back"
+            disabled={isWatchMode || activeTab?.canGoBack === false}
+            onClick={onBack}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M10 3.5L5.5 8L10 12.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="ft-nav-icon"
+            aria-label="Forward"
+            title="Forward"
+            disabled={isWatchMode || activeTab?.canGoForward === false}
+            onClick={onForward}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M6 3.5L10.5 8L6 12.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="ft-nav-icon"
+            aria-label="Reload"
+            title="Reload"
+            disabled={isWatchMode}
+            onClick={onReload}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M12.5 8A4.5 4.5 0 1 1 11.2 4.8M11.5 2.5V5.2H8.8"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
 
-      <div className="ft-takeover-actions">
-        {backgroundNeedsHuman.length > 0 && (
-          <div className="ft-bg-needs-human-wrap">
+          {backgroundNeedsHuman.length > 0 && (
+            <div className="ft-bg-needs-human-wrap" ref={switcherWrapRef} style={{ marginLeft: '6px' }}>
+              <button
+                type="button"
+                className="ft-attention-pill"
+                data-testid="bg-needs-human-btn"
+                onClick={() => {
+                  if (backgroundNeedsHuman.length === 1 && backgroundNeedsHuman[0]) {
+                    onSwitchToNeedsHuman(
+                      backgroundNeedsHuman[0].nodeId,
+                      backgroundNeedsHuman[0].session.sessionId,
+                    );
+                  } else {
+                    setSwitcherOpen((prev) => !prev);
+                  }
+                }}
+              >
+                <span className="ft-dot ft-dot-amber" aria-hidden="true" />
+                {backgroundNeedsHuman.length === 1
+                  ? '1 needs input'
+                  : `${backgroundNeedsHuman.length} need input`}
+              </button>
+
+              {switcherOpen && backgroundNeedsHuman.length > 1 && (
+                <div className="ft-bg-needs-human-menu" data-testid="bg-needs-human-menu">
+                  {backgroundNeedsHuman.map((item) => (
+                    <button
+                      key={`${item.nodeId}:${item.session.sessionId}`}
+                      type="button"
+                      className="ft-bg-needs-human-item"
+                      data-testid={`switch-needs-human-${item.nodeId}:${item.session.sessionId}`}
+                      onClick={() => {
+                        setSwitcherOpen(false);
+                        onSwitchToNeedsHuman(item.nodeId, item.session.sessionId);
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 600, fontSize: '12px' }}>
+                          {item.session.title || item.session.sessionId}
+                        </div>
+                        <div style={{ fontSize: '11px', color: '#fde68a' }}>
+                          {item.nodeName}
+                          {item.session.needsHumanMessage
+                            ? ` · ${item.session.needsHumanMessage}`
+                            : ''}
+                        </div>
+                      </div>
+                      <span style={{ fontSize: '11.5px', color: '#fde68a', flexShrink: 0 }}>
+                        {isWatchMode ? 'Watch →' : 'Switch →'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {pendingTlsCount > 0 && (
             <button
               type="button"
-              className="ft-btn ft-btn-alert"
-              data-testid="bg-needs-human-btn"
-              onClick={() => {
-                if (backgroundNeedsHuman.length === 1 && backgroundNeedsHuman[0]) {
-                  onSwitchToNeedsHuman(
-                    backgroundNeedsHuman[0].nodeId,
-                    backgroundNeedsHuman[0].session.sessionId,
-                  );
-                } else {
-                  setSwitcherOpen((prev) => !prev);
-                }
-              }}
+              className="ft-attention-pill"
+              style={{ marginLeft: '6px' }}
+              data-testid="focused-tls-btn"
+              onClick={onOpenTlsPins}
             >
-              Needs Human ({backgroundNeedsHuman.length})
+              <span className="ft-dot ft-dot-amber" aria-hidden="true" />
+              TLS ({pendingTlsCount})
             </button>
+          )}
+        </div>
 
-            {switcherOpen && backgroundNeedsHuman.length > 1 && (
-              <div className="ft-bg-needs-human-menu" data-testid="bg-needs-human-menu">
-                {backgroundNeedsHuman.map((item) => (
-                  <button
-                    key={`${item.nodeId}:${item.session.sessionId}`}
-                    type="button"
-                    className="ft-bg-needs-human-item"
-                    data-testid={`switch-needs-human-${item.nodeId}:${item.session.sessionId}`}
-                    onClick={() => {
-                      setSwitcherOpen(false);
-                      onSwitchToNeedsHuman(item.nodeId, item.session.sessionId);
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontWeight: 600 }}>
-                        [{item.nodeName}] {item.session.title || item.session.sessionId}
-                      </div>
-                      <div style={{ fontSize: '11px', color: '#fde68a' }}>
-                        {item.session.needsHumanReason ?? 'agent_request'}
-                        {item.session.needsHumanMessage ? ` — ${item.session.needsHumanMessage}` : ''}
-                      </div>
-                    </div>
-                    <span>{isWatchMode ? 'Watch →' : 'Switch →'}</span>
-                  </button>
-                ))}
+        {/* Centered Arc/Safari Domain/URL Pill */}
+        <form className="ft-url-pill-form" onSubmit={handleUrlSubmit}>
+          <div className={`ft-url-pill ${isWatchMode ? 'is-readonly' : 'is-editable'}`}>
+            {urlParts.isSecure && (
+              <svg
+                width="11"
+                height="11"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+                style={{ color: '#64748b', flexShrink: 0 }}
+              >
+                <rect
+                  x="3.5"
+                  y="7"
+                  width="9"
+                  height="6.5"
+                  rx="1.5"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                />
+                <path
+                  d="M5.5 7V5.2A2.5 2.5 0 0 1 10.5 5.2V7"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                />
+              </svg>
+            )}
+
+            {isWatchMode ? (
+              <div className="ft-watch-url-stack">
+                <div className="ft-watch-url-pretty" aria-hidden="true">
+                  <span className="ft-url-domain">{urlParts.domain}</span>
+                  {urlParts.path && <span className="ft-url-path">{urlParts.path}</span>}
+                </div>
+                <input
+                  type="text"
+                  readOnly
+                  className="ft-url-pill-input is-readonly ft-watch-url-native"
+                  aria-label="Watched session URL (read-only)"
+                  data-testid="watch-url-input"
+                  value={session.url || 'about:blank'}
+                />
               </div>
+            ) : (
+              <input
+                ref={urlInputRef}
+                type="text"
+                className="ft-url-pill-input"
+                aria-label="Takeover URL bar"
+                placeholder="Search or enter URL…"
+                data-testid="takeover-url-input"
+                value={urlDraft}
+                onFocus={() => setUrlFocused(true)}
+                onBlur={() => {
+                  setUrlFocused(false);
+                  if (pendingNewTabFocusRef) {
+                    pendingNewTabFocusRef.current = false;
+                  }
+                }}
+                onChange={(e) => setUrlDraft(e.target.value)}
+              />
             )}
           </div>
-        )}
+        </form>
 
-        {!isWatchMode && (
-          <input
-            type="text"
-            className="ft-takeover-note-input"
-            aria-label="Optional handback note for agent"
-            placeholder="Optional note for agent…"
-            maxLength={1000}
-            data-testid="takeover-human-note"
-            value={humanNote}
-            onChange={(e) => setHumanNote(e.target.value)}
-          />
-        )}
+        {/* Right: Subtle Icons + Single Crisp Take Over / Hand Back Action Pill */}
+        <div className="ft-crystal-right-actions">
+          {!isWatchMode && (
+            <input
+              type="text"
+              className="ft-takeover-note-input"
+              aria-label="Optional handback note for agent"
+              placeholder="Note for agent…"
+              maxLength={1000}
+              data-testid="takeover-human-note"
+              value={humanNote}
+              onChange={(e) => setHumanNote(e.target.value)}
+            />
+          )}
 
-        {pendingTlsCount > 0 && (
-          <button
-            type="button"
-            className="ft-btn ft-btn-alert"
-            data-testid="focused-tls-btn"
-            onClick={onOpenTlsPins}
-          >
-            TLS ({pendingTlsCount})
-          </button>
-        )}
-
-        {isWatchMode && onToggleAgentCursor && (
-          <button
-            type="button"
-            className={`ft-btn ${showAgentCursor ? 'ft-btn-active' : ''}`}
-            aria-pressed={showAgentCursor}
-            data-testid="toggle-agent-cursor-btn"
-            title={
-              showAgentCursor
-                ? 'Hide live agent cursor overlay'
-                : 'Show live agent cursor overlay'
-            }
-            onClick={onToggleAgentCursor}
-          >
-            Cursor
-          </button>
-        )}
-
-        <button
-          type="button"
-          className={`ft-btn ${activityOpen ? 'ft-btn-active' : ''}`}
-          aria-pressed={activityOpen}
-          data-testid="focused-activity-btn"
-          onClick={onToggleActivity}
-        >
-          Activity
-        </button>
-
-        <button
-          type="button"
-          className={`ft-btn ${isFullscreen ? 'ft-btn-active' : ''}`}
-          aria-pressed={isFullscreen}
-          data-testid="toggle-fullscreen-btn"
-          title="Toggle Full Screen (F11)"
-          onClick={onToggleFullscreen}
-        >
-          {isFullscreen ? 'Exit Full Screen' : 'Full Screen'}
-        </button>
-
-        {isWatchMode ? (
-          <button
-            type="button"
-            className="ft-btn ft-btn-primary"
-            disabled={privacyMasked}
-            data-testid="watch-takeover-btn"
-            title={
-              privacyMasked
-                ? 'Take Over disabled while Keeper Privacy Shield is active'
-                : 'Acquire interactive control of this browser session'
-            }
-            onClick={onTakeOver}
-          >
-            Take Over
-          </button>
-        ) : (
-          <>
+          {isWatchMode && onToggleAgentCursor && (
             <button
               type="button"
-              className="ft-btn ft-btn-amber"
-              data-testid="takeover-pause-release-btn"
-              onClick={() => {
-                onPauseAndRelease(trimmedNote);
-                setHumanNote('');
-              }}
+              className={`ft-tool-btn ${showAgentCursor ? 'is-active' : ''}`}
+              aria-label="Toggle live agent cursor"
+              aria-pressed={showAgentCursor}
+              data-testid="toggle-agent-cursor-btn"
+              title={
+                showAgentCursor
+                  ? 'Hide live agent cursor overlay'
+                  : 'Show live agent cursor overlay'
+              }
+              onClick={onToggleAgentCursor}
             >
-              Pause &amp; Release
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M3 2.5L7 13.5L8.9 9.2L13.2 7.4L3 2.5Z"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                  strokeLinejoin="round"
+                />
+              </svg>
             </button>
+          )}
 
+          <button
+            type="button"
+            className={`ft-tool-btn ${activityOpen ? 'is-active' : ''}`}
+            aria-label="Toggle Inspector and Activity"
+            aria-pressed={activityOpen}
+            title="Inspector & Activity (i)"
+            data-testid="focused-activity-btn"
+            onClick={onToggleActivity}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect
+                x="2"
+                y="2.5"
+                width="12"
+                height="11"
+                rx="2"
+                stroke="currentColor"
+                strokeWidth="1.3"
+              />
+              <line x1="10" y1="2.8" x2="10" y2="13.2" stroke="currentColor" strokeWidth="1.3" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            className={`ft-tool-btn ${isFullscreen ? 'is-active' : ''}`}
+            aria-label={isFullscreen ? 'Exit Full Screen' : 'Full Screen'}
+            aria-pressed={isFullscreen}
+            title="Full Screen (F11)"
+            data-testid="toggle-fullscreen-btn"
+            onClick={onToggleFullscreen}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M2.5 6V2.5H6M10 2.5H13.5V6M13.5 10V13.5H10M6 13.5H2.5V10"
+                stroke="currentColor"
+                strokeWidth="1.3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+
+          {isWatchMode ? (
             <button
               type="button"
-              className="ft-btn ft-btn-emerald"
-              data-testid="takeover-handback-btn"
-              onClick={() => {
-                onHandback(trimmedNote);
-                setHumanNote('');
-              }}
+              className="ft-takeover-pill"
+              disabled={privacyMasked}
+              data-testid="watch-takeover-btn"
+              title={
+                privacyMasked
+                  ? 'Take Over disabled while Keeper Privacy Shield is active'
+                  : 'Acquire interactive control of this browser pane'
+              }
+              onClick={onTakeOver}
             >
-              Hand Back
+              Take Over
             </button>
-          </>
-        )}
+          ) : (
+            <>
+              <button
+                type="button"
+                className="ft-btn ft-btn-sm"
+                data-testid="takeover-pause-release-btn"
+                title="Release control and leave the agent paused"
+                onClick={() => {
+                  onPauseAndRelease(trimmedNote);
+                  setHumanNote('');
+                }}
+              >
+                Pause
+              </button>
+
+              <button
+                type="button"
+                className="ft-handback-pill"
+                data-testid="takeover-handback-btn"
+                onClick={() => {
+                  onHandback(trimmedNote);
+                  setHumanNote('');
+                }}
+              >
+                Hand Back
+              </button>
+            </>
+          )}
+        </div>
       </div>
     </header>
   );

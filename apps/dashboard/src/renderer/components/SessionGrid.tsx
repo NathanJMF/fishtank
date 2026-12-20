@@ -1,20 +1,17 @@
 import React, { useMemo } from 'react';
-import type { SessionSummary } from '@fish/protocol';
+import type { PendingTlsApproval } from '@fish/protocol';
 import type { NodeStateSnapshot } from '@fishtank/node-client';
 import type { GridDensity } from '../../preload/types.js';
 import type { AgentPointerStateEntry } from '../agent-pointer-state.js';
 import { makeTileKey, type FrameBus } from '../frame-bus.js';
+import {
+  comparePaneTiles,
+  evaluatePaneAttention,
+  type SortablePaneTile,
+} from '../pane-sorting.js';
 import { SessionTile } from './SessionTile.js';
 
 export type SessionStatusFilter = 'all' | 'needs_human' | 'active' | 'paused';
-
-export interface FlattenedSessionTile {
-  readonly tileKey: string;
-  readonly nodeId: string;
-  readonly nodeName: string;
-  readonly session: SessionSummary;
-  readonly privacyMasked: boolean;
-}
 
 export interface SessionGridProps {
   nodes: readonly NodeStateSnapshot[];
@@ -26,37 +23,17 @@ export interface SessionGridProps {
   agentPointers?: Readonly<Record<string, AgentPointerStateEntry>>;
   showAgentCursor?: boolean;
   frameBus: FrameBus;
-  onChangeDensity: (density: GridDensity) => void;
-  onChangeStatusFilter: (filter: SessionStatusFilter) => void;
-  onChangeSearchQuery: (query: string) => void;
   onTogglePin: (tileKey: string) => void;
   onOpenSession: (nodeId: string) => void;
+  onOpenNodeManager: () => void;
+  onClearFilters: () => void;
   onWatch: (nodeId: string, sessionId: string) => void;
   onTakeover: (nodeId: string, sessionId: string) => void;
+  onApproveTls: (nodeId: string, approval: PendingTlsApproval) => void;
   onPause: (nodeId: string, sessionId: string) => void;
   onResume: (nodeId: string, sessionId: string) => void;
   onClose: (nodeId: string, sessionId: string) => void;
   onTileVisibilityChange: (tileKey: string, visible: boolean) => void;
-}
-
-function statePriority(state: SessionSummary['state']): number {
-  switch (state) {
-    case 'needs_human':
-      return 0;
-    case 'human_control':
-      return 1;
-    case 'keeper_fill':
-      return 2;
-    case 'working':
-      return 3;
-    case 'paused':
-      return 4;
-    case 'idle':
-      return 5;
-    case 'closed':
-    default:
-      return 6;
-  }
 }
 
 export const SessionGrid: React.FC<SessionGridProps> = ({
@@ -69,20 +46,20 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
   agentPointers,
   showAgentCursor = true,
   frameBus,
-  onChangeDensity,
-  onChangeStatusFilter,
-  onChangeSearchQuery,
   onTogglePin,
   onOpenSession,
+  onOpenNodeManager,
+  onClearFilters,
   onWatch,
   onTakeover,
+  onApproveTls,
   onPause,
   onResume,
   onClose,
   onTileVisibilityChange,
 }) => {
-  const allTiles = useMemo<FlattenedSessionTile[]>(() => {
-    const out: FlattenedSessionTile[] = [];
+  const allTiles = useMemo<SortablePaneTile[]>(() => {
+    const out: SortablePaneTile[] = [];
     for (const node of nodes) {
       for (const session of node.sessions) {
         if (session.state === 'closed') {
@@ -90,38 +67,23 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
         }
         const tileKey = makeTileKey(node.nodeId, session.sessionId);
         const masked = Boolean(node.privacyMaskedSessions[session.sessionId]?.active);
+        const sessionPendingTls = node.pendingTls.filter(
+          (approval) => approval.sessionId === session.sessionId,
+        );
+        const attention = evaluatePaneAttention(session, sessionPendingTls);
         out.push({
           tileKey,
           nodeId: node.nodeId,
           nodeName: node.name,
           session,
           privacyMasked: masked,
+          pendingTls: sessionPendingTls,
+          attention,
         });
       }
     }
     return out;
   }, [nodes]);
-
-  const counts = useMemo(() => {
-    let needsHuman = 0;
-    let active = 0;
-    let paused = 0;
-    for (const tile of allTiles) {
-      if (selectedNodeId !== 'all' && tile.nodeId !== selectedNodeId) {
-        continue;
-      }
-      if (tile.session.state === 'needs_human') needsHuman += 1;
-      if (
-        tile.session.state === 'working' ||
-        tile.session.state === 'keeper_fill' ||
-        tile.session.state === 'human_control'
-      ) {
-        active += 1;
-      }
-      if (tile.session.state === 'paused') paused += 1;
-    }
-    return { needsHuman, active, paused };
-  }, [allTiles, selectedNodeId]);
 
   const filteredAndSortedTiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -130,7 +92,7 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
       if (selectedNodeId !== 'all' && tile.nodeId !== selectedNodeId) {
         return false;
       }
-      if (statusFilter === 'needs_human' && tile.session.state !== 'needs_human') {
+      if (statusFilter === 'needs_human' && !tile.attention.needsInput) {
         return false;
       }
       if (
@@ -164,18 +126,7 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
       return true;
     });
 
-    return filtered.sort((a, b) => {
-      const aPinned = pinnedKeys.has(a.tileKey) ? 0 : 1;
-      const bPinned = pinnedKeys.has(b.tileKey) ? 0 : 1;
-      if (aPinned !== bPinned) {
-        return aPinned - bPinned;
-      }
-      const pDiff = statePriority(a.session.state) - statePriority(b.session.state);
-      if (pDiff !== 0) {
-        return pDiff;
-      }
-      return a.tileKey.localeCompare(b.tileKey);
-    });
+    return filtered.sort((a, b) => comparePaneTiles(a, b, pinnedKeys));
   }, [allTiles, selectedNodeId, statusFilter, searchQuery, pinnedKeys]);
 
   const onlineNodes = useMemo(
@@ -190,95 +141,112 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
     return onlineNodes[0]?.nodeId ?? null;
   }, [selectedNodeId, onlineNodes]);
 
+  const hasActiveFilters =
+    selectedNodeId !== 'all' || statusFilter !== 'all' || searchQuery.trim().length > 0;
+
   return (
-    <section
-      style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}
-      aria-label="Browser Session Grid"
-    >
-      <div className="ft-filter-bar">
-        <div className="ft-filter-group" role="group" aria-label="Filter sessions by state">
-          {(
-            [
-              { id: 'all', label: 'All' },
-              {
-                id: 'needs_human',
-                label: `Needs Human${counts.needsHuman > 0 ? ` (${counts.needsHuman})` : ''}`,
-              },
-              { id: 'active', label: `Active${counts.active > 0 ? ` (${counts.active})` : ''}` },
-              { id: 'paused', label: `Paused${counts.paused > 0 ? ` (${counts.paused})` : ''}` },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              className={`ft-filter-tab ${statusFilter === tab.id ? 'is-active' : ''}`}
-              aria-pressed={statusFilter === tab.id}
-              onClick={() => onChangeStatusFilter(tab.id)}
-            >
-              {tab.label}
-            </button>
-          ))}
-
-          <input
-            type="search"
-            className="ft-search-input"
-            aria-label="Search sessions"
-            placeholder="Search title, URL, label, or node…"
-            value={searchQuery}
-            onChange={(e) => onChangeSearchQuery(e.target.value)}
-          />
-        </div>
-
-        <div className="ft-filter-group">
-          <div className="ft-density-group" role="group" aria-label="Grid density">
-            {(['3x2', '3x3'] as const).map((option) => (
-              <button
-                key={option}
-                type="button"
-                className={`ft-density-btn ${density === option ? 'is-active' : ''}`}
-                aria-pressed={density === option}
-                data-testid={`density-btn-${option}`}
-                onClick={() => onChangeDensity(option)}
-              >
-                {option.replace('x', '×')}
-              </button>
-            ))}
-          </div>
-
-          <button
-            type="button"
-            className="ft-btn ft-btn-primary"
-            disabled={!defaultTargetNodeId}
-            data-testid="new-session-btn"
-            onClick={() => {
-              if (defaultTargetNodeId) {
-                onOpenSession(defaultTargetNodeId);
-              }
-            }}
-          >
-            + New Session
-          </button>
-        </div>
-      </div>
-
+    <section className="ft-grid-section" aria-label="Browser Session Grid">
       <div className="ft-grid-scroll">
         {filteredAndSortedTiles.length === 0 ? (
           <div className="ft-empty-state" data-testid="empty-session-grid">
-            <h2>No Matching Browser Sessions</h2>
-            <p>
-              {onlineNodes.length === 0
-                ? 'Connect a local or remote Fish node via "+ Nodes" to monitor live agent browsers.'
-                : 'Open a new owner browser session or adjust your active node/status filters.'}
-            </p>
-            {defaultTargetNodeId && (
-              <button
-                type="button"
-                className="ft-btn ft-btn-primary"
-                onClick={() => onOpenSession(defaultTargetNodeId)}
-              >
-                + New Session
-              </button>
-            )}
+            <div className="ft-empty-card">
+              <div className="ft-empty-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 16 16" fill="none">
+                  <rect
+                    x="1.5"
+                    y="2"
+                    width="13"
+                    height="12"
+                    rx="2.5"
+                    stroke="currentColor"
+                    strokeWidth="1.25"
+                  />
+                  <line
+                    x1="8"
+                    y1="2.5"
+                    x2="8"
+                    y2="13.5"
+                    stroke="rgba(248,250,252,0.45)"
+                    strokeWidth="1.05"
+                  />
+                  <line
+                    x1="2"
+                    y1="8"
+                    x2="14"
+                    y2="8"
+                    stroke="rgba(248,250,252,0.45)"
+                    strokeWidth="1.05"
+                  />
+                </svg>
+              </div>
+
+              <h2>
+                {hasActiveFilters && allTiles.length > 0
+                  ? 'No panes match your filter'
+                  : onlineNodes.length > 0
+                    ? 'Standing by'
+                    : 'No Fish nodes connected'}
+              </h2>
+
+              <p>
+                {hasActiveFilters && allTiles.length > 0
+                  ? 'Clear the active filter or search query to view all running browser panes.'
+                  : onlineNodes.length > 0
+                    ? 'Live agent browsers appear here automatically. Open a new pane whenever you want to drive one directly.'
+                    : 'Connect a local or remote Fish node to monitor live agent browsers in real time.'}
+              </p>
+
+              {nodes.length > 0 && (
+                <div className="ft-empty-nodes" aria-label="Connected Fish nodes">
+                  {nodes.map((node) => (
+                    <span key={node.nodeId} className="ft-empty-node-pill">
+                      <span
+                        className={`ft-dot ${
+                          node.status === 'online'
+                            ? 'ft-dot-emerald'
+                            : node.status === 'pending_approval' || node.status === 'degraded'
+                              ? 'ft-dot-amber'
+                              : 'ft-dot-slate'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      {node.name}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="ft-empty-actions">
+                {hasActiveFilters && allTiles.length > 0 ? (
+                  <button
+                    type="button"
+                    className="ft-btn"
+                    data-testid="empty-clear-filters-btn"
+                    onClick={onClearFilters}
+                  >
+                    Clear Filters
+                  </button>
+                ) : defaultTargetNodeId ? (
+                  <button
+                    type="button"
+                    className="ft-btn ft-btn-primary"
+                    data-testid="empty-new-pane-btn"
+                    onClick={() => onOpenSession(defaultTargetNodeId)}
+                  >
+                    New Browser Pane
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="ft-btn ft-btn-primary"
+                    data-testid="empty-connect-node-btn"
+                    onClick={onOpenNodeManager}
+                  >
+                    Connect Fish Node
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         ) : (
           <div
@@ -294,12 +262,14 @@ export const SessionGrid: React.FC<SessionGridProps> = ({
                 session={tile.session}
                 privacyMasked={tile.privacyMasked}
                 pinned={pinnedKeys.has(tile.tileKey)}
+                attention={tile.attention}
                 agentPointer={agentPointers?.[tile.tileKey] ?? null}
                 showAgentCursor={showAgentCursor}
                 frameBus={frameBus}
                 onTogglePin={onTogglePin}
                 onWatch={onWatch}
                 onTakeover={onTakeover}
+                onApproveTls={onApproveTls}
                 onPause={onPause}
                 onResume={onResume}
                 onClose={onClose}

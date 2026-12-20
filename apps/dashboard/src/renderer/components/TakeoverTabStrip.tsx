@@ -83,13 +83,18 @@ export const TakeoverTabStrip: React.FC<TakeoverTabStripProps> = ({
                 }
               }}
             >
-              {tab.loading && (
+              {tab.loading ? (
                 <span
                   className="ft-tab-loading"
                   aria-label="Loading"
                   data-testid={`takeover-tab-loading-${tab.tabId}`}
                 />
-              )}
+              ) : isActive ? (
+                <span
+                  className={`ft-dot ${readOnly ? 'ft-dot-emerald' : 'ft-dot-blue'}`}
+                  aria-hidden="true"
+                />
+              ) : null}
               <span className="ft-tab-title">{label}</span>
               {!readOnly && (
                 <button

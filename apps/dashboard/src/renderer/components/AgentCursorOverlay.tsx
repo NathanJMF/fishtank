@@ -420,16 +420,15 @@ export const AgentCursorOverlay: React.FC<AgentCursorOverlayProps> = ({
           aria-hidden="true"
         >
           <path
-            d="M1.5 1.5L8.6 21.4L11.8 14.1L19.4 11.1L1.5 1.5Z"
-            fill={isSecretAction ? '#c084fc' : '#22d3ee'}
-            stroke="#020617"
-            strokeWidth="2.1"
+            d="M2 2L9.2 21L12.3 13.8L19.6 10.9L2 2Z"
+            fill="#f8fafc"
+            stroke="#0b0d12"
+            strokeWidth="2"
             strokeLinejoin="round"
           />
           <path
-            d="M4.1 4.4L8.8 17.5L11.0 12.7L15.9 10.7L4.1 4.4Z"
-            fill="#f8fafc"
-            fillOpacity="0.95"
+            d="M2 2L9.2 21L12.3 13.8L19.6 10.9L2 2Z"
+            fill={isSecretAction ? 'rgba(192, 132, 252, 0.34)' : 'rgba(52, 211, 153, 0.24)'}
           />
         </svg>
 
@@ -438,6 +437,10 @@ export const AgentCursorOverlay: React.FC<AgentCursorOverlayProps> = ({
             className={`ft-agent-cursor-pill${isSecretAction ? ' is-secret' : ''}${flipPillX ? ' flip-x' : ''}${flipPillY ? ' flip-y' : ''}`}
             data-testid={`${testIdPrefix}-pill`}
           >
+            <span
+              className={`ft-dot ${isSecretAction ? 'ft-dot-violet' : 'ft-dot-emerald'}`}
+              aria-hidden="true"
+            />
             {actionLabel}
           </span>
         )}

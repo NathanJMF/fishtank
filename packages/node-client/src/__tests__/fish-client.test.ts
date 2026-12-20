@@ -610,7 +610,7 @@ describe('FishClient (TLS 1.3 HTTPS + WSS)', () => {
     const helloMsg = server.wsClientMessages.find((m) => m.type === 'hello');
     expect(helloMsg).toMatchObject({
       type: 'hello',
-      clientVersion: '0.3.2',
+      clientVersion: '0.4.0',
       protocolMinor: 2,
       capabilities: expect.arrayContaining(['tabs.v1', 'pointer.v1']),
     });

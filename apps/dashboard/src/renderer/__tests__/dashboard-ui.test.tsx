@@ -263,7 +263,7 @@ describe('TakeoverCanvas geometry & wheel normalization helpers', () => {
 });
 
 describe('Dashboard UI Components (SessionGrid, SessionTile, NodeBar, TakeoverCanvas, TakeoverBar, TlsPinDialog, NodeManagerModal)', () => {
-  it('supports 3x2/3x3 toggle, adblock counters, pin-to-top watch promotion, and remote Keeper auto-pair', async () => {
+  it('supports 2x2/3x2/4x3 density toggle, node popover adblock/Keeper auto-pair, pin-to-top watch promotion, and human-readable Inspector activity', async () => {
     const snapshot: GlobalViewSnapshot = {
       nodes: [
         makeNode({
@@ -292,24 +292,24 @@ describe('Dashboard UI Components (SessionGrid, SessionTile, NodeBar, TakeoverCa
 
     render(<App bridge={bridge} frameBus={frameBus} />);
 
-    // Verify NodeBar adblock badge and tile adblock counter.
-    expect((await screen.findByTestId('node-adblock-node-alpha')).textContent).toContain(
-      'Shield 42',
-    );
-    expect(screen.getByTestId('tile-adblock-node-alpha:sess-1').textContent).toContain(
-      'Blocked: 15',
-    );
+    // Default 3-column grid (3x2) and node popover adblock badge.
+    expect((await screen.findByTestId('session-grid')).getAttribute('data-density')).toBe('3x2');
+    expect(screen.getByTestId('node-adblock-node-alpha').textContent).toContain('42 shielded');
 
-    // Toggle 3x2 -> 3x3 density.
-    fireEvent.click(screen.getByTestId('density-btn-3x3'));
-    expect(screen.getByTestId('session-grid').getAttribute('data-density')).toBe('3x3');
-    expect(bridge.setPreferences).toHaveBeenCalledWith({ density: '3x3' });
+    // Toggle 3x2 -> 4x3 and 2x2 density.
+    fireEvent.click(screen.getByTestId('density-btn-4x3'));
+    expect(screen.getByTestId('session-grid').getAttribute('data-density')).toBe('4x3');
+    expect(bridge.setPreferences).toHaveBeenCalledWith({ density: '4x3' });
 
-    // Trigger remote Keeper auto-pair from NodeBar.
+    fireEvent.click(screen.getByTestId('density-btn-2x2'));
+    expect(screen.getByTestId('session-grid').getAttribute('data-density')).toBe('2x2');
+    expect(bridge.setPreferences).toHaveBeenCalledWith({ density: '2x2' });
+
+    // Trigger remote Keeper auto-pair from Node popover.
     fireEvent.click(screen.getByTestId('node-autopair-node-alpha'));
     expect(bridge.keeperAutoPair).toHaveBeenCalledWith('node-alpha');
 
-    // Pin sess-2 to top -> promotes to watchedTileKeys in setViewState and sorts first.
+    // Pin sess-2 to top -> promotes to watchedTileKeys in setViewState and sorts first (when no urgent pane exists).
     fireEvent.click(screen.getByTestId('tile-pin-node-alpha:sess-2'));
     await waitFor(() => {
       expect(bridge.setViewState).toHaveBeenLastCalledWith(
@@ -322,10 +322,12 @@ describe('Dashboard UI Components (SessionGrid, SessionTile, NodeBar, TakeoverCa
     const tiles = screen.getAllByRole('article');
     expect(tiles[0]?.getAttribute('data-tile-key')).toBe('node-alpha:sess-2');
 
-    // Open Activity Drawer and verify multi-host event rendering.
+    // Inspector is hidden by default, opens on click, and formats human-readable labels (zero snake_case).
+    expect(screen.queryByTestId('activity-drawer')).toBeNull();
     fireEvent.click(screen.getByTestId('toggle-activity-btn'));
     const drawerText = screen.getByTestId('activity-drawer').textContent ?? '';
-    expect(drawerText).toContain('adblock_blocked');
+    expect(drawerText).toContain('Shielded Tracker');
+    expect(drawerText).not.toContain('adblock_blocked');
     expect(drawerText).toContain('Blocked tracker script');
 
     frameBus.dispose();
@@ -379,10 +381,11 @@ describe('Dashboard UI Components (SessionGrid, SessionTile, NodeBar, TakeoverCa
 
     render(<App bridge={bridge} frameBus={frameBus} />);
 
-    // Verify TakeoverBar renders editable URL input and adblock count.
+    // Verify TakeoverBar renders editable URL input and Inspector Session Telemetry shows adblock count.
     const urlInput = (await screen.findByTestId('takeover-url-input')) as HTMLInputElement;
     expect(urlInput.value).toBe('https://app.example.com/home');
-    expect(screen.getByTestId('takeover-adblock-count').textContent).toContain('Blocked: 7');
+    fireEvent.click(screen.getByTestId('focused-activity-btn'));
+    expect(screen.getByTestId('takeover-adblock-count').textContent).toContain('7 shielded');
 
     // Submit edited URL -> sends input.navigate goto.
     fireEvent.focus(urlInput);
@@ -508,8 +511,9 @@ describe('Dashboard UI Components (SessionGrid, SessionTile, NodeBar, TakeoverCa
 
     render(<App bridge={bridge} frameBus={frameBus} />);
 
-    // Open TLS Pin Dialog and approve with session scope.
-    fireEvent.click(await screen.findByTestId('open-tls-btn'));
+    // Open TLS Pin Dialog via Attention Popover and approve with session scope.
+    fireEvent.click(await screen.findByTestId('attention-pill'));
+    fireEvent.click(await screen.findByTestId('attention-open-tls-btn'));
     const tlsDialogText = screen.getByTestId('tls-pin-dialog').textContent ?? '';
     expect(tlsDialogText).toContain('Node Alpha');
     expect(tlsDialogText).toContain('https://10.10.0.1:8443');
@@ -723,7 +727,8 @@ describe('Dashboard UI Components (SessionGrid, SessionTile, NodeBar, TakeoverCa
     expect(badges[0]!.getAttribute('title')).toContain('Billing Invoices');
     expect(badges[0]!.getAttribute('title')).toContain('https://releases.example.com/v030');
 
-    // Searching a background tab's title filters to the multi-tab session.
+    // Open Cmd/Ctrl+K Search popover and search a background tab's title.
+    fireEvent.click(screen.getByTestId('search-popover-trigger'));
     const searchInput = screen.getByLabelText('Search sessions');
     fireEvent.change(searchInput, { target: { value: 'Billing Invoices' } });
     expect(screen.queryByTestId('session-tile-node-alpha:sess-multi')).not.toBeNull();
@@ -1090,9 +1095,9 @@ describe('Dashboard UI Components (SessionGrid, SessionTile, NodeBar, TakeoverCa
       });
     });
 
-    // Clear Watching + live agent state badges + read-only URL bar + read-only tab strip.
+    // Clear Watching + live agent state whisper + read-only URL pill + read-only tab strip.
     expect(screen.getByTestId('focused-mode-badge').textContent).toBe('Watching');
-    expect(screen.getByTestId('focused-session-state').textContent).toBe('Working');
+    expect(screen.getByTestId('focused-session-state').textContent).toBe('Agent active');
     const watchUrlInput = screen.getByTestId('watch-url-input') as HTMLInputElement;
     expect(watchUrlInput.readOnly).toBe(true);
     expect(watchUrlInput.value).toBe('https://docs.example.com/guide');
@@ -1141,12 +1146,16 @@ describe('Dashboard UI Components (SessionGrid, SessionTile, NodeBar, TakeoverCa
     fireEvent.click(screen.getByTestId('toggle-fullscreen-btn'));
     await waitFor(() => {
       expect(bridge.setFullscreen).toHaveBeenCalledWith(true);
-      expect(screen.getByTestId('toggle-fullscreen-btn').textContent).toBe('Exit Full Screen');
+      expect(screen.getByTestId('toggle-fullscreen-btn').getAttribute('aria-label')).toBe(
+        'Exit Full Screen',
+      );
     });
     fireEvent.keyDown(window, { key: 'F11', code: 'F11' });
     await waitFor(() => {
       expect(bridge.setFullscreen).toHaveBeenCalledWith(false);
-      expect(screen.getByTestId('toggle-fullscreen-btn').textContent).toBe('Full Screen');
+      expect(screen.getByTestId('toggle-fullscreen-btn').getAttribute('aria-label')).toBe(
+        'Full Screen',
+      );
     });
 
     // 5. Pending TLS approval banner surfaces live while watching -> Approve & Deny work directly!

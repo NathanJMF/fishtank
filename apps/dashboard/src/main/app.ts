@@ -161,7 +161,7 @@ function connectDiscoveredNode(node: DiscoveredNode): void {
       tls: node.tls,
       credentials,
       clientName: 'Fishtank Global View',
-      clientVersion: '0.3.2',
+      clientVersion: '0.4.0',
     },
   });
 }
@@ -312,8 +312,8 @@ async function bootstrapDashboard(): Promise<void> {
     height: 940,
     minWidth: 960,
     minHeight: 640,
-    title: 'Fishtank — Multi-Host Browser Global View',
-    backgroundColor: '#050c14',
+    title: 'Fishtank',
+    backgroundColor: '#0b0d12',
     show: true,
     webPreferences: {
       session: dashboardSession,

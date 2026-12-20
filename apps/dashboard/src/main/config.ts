@@ -18,7 +18,7 @@ import {
 } from '@fishtank/node-client';
 import type { DashboardPreferences, GridDensity } from './types.js';
 
-export const GridDensitySchema = z.enum(['3x2', '3x3']);
+export const GridDensitySchema = z.enum(['2x2', '3x2', '3x3', '4x3']);
 
 export const DashboardPreferencesFileSchema = z
   .object({

@@ -22,7 +22,7 @@ import type {
   HubActiveTakeover,
 } from '@fishtank/node-client';
 
-export type GridDensity = '3x2' | '3x3';
+export type GridDensity = '2x2' | '3x2' | '3x3' | '4x3';
 
 export interface DashboardPreferences {
   density: GridDensity;

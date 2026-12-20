@@ -677,7 +677,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   return (
     <div
       ref={shellRef}
-      className={`ft-takeover-canvas-shell ${isWatchMode ? 'is-watch-mode' : ''}`}
+      className={`ft-takeover-canvas-shell ${isWatchMode ? 'is-watch-mode' : 'is-takeover-mode'}`}
       tabIndex={isWatchMode ? -1 : 0}
       role={isWatchMode ? 'region' : 'application'}
       aria-readonly={isWatchMode ? 'true' : undefined}
@@ -736,17 +736,34 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
       />
 
       {!hasFrame && !privacyMasked && (
-        <div className="ft-tile-placeholder" data-testid="focused-awaiting-frame">
+        <div className="ft-pane-placeholder" data-testid="focused-awaiting-frame">
           <span>Awaiting live frame…</span>
         </div>
       )}
 
       {privacyMasked && (
         <div className="ft-privacy-veil" data-testid="focused-privacy-shield">
-          <strong>Privacy Shield Active</strong>
-          <span style={{ fontSize: '12px', color: '#d8b4fe' }}>
-            Keeper zero-leak credential injection in progress
-          </span>
+          <div className="ft-privacy-icon-ring" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+              <rect
+                x="5"
+                y="11"
+                width="14"
+                height="10"
+                rx="2.5"
+                stroke="currentColor"
+                strokeWidth="1.6"
+              />
+              <path
+                d="M8 11V7.5C8 5.29 9.79 3.5 12 3.5C14.21 3.5 16 5.29 16 7.5V11"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+              />
+            </svg>
+          </div>
+          <div className="ft-privacy-title">Private Sign-In · Keeper</div>
+          <div className="ft-privacy-sub">Keeper is filling credentials securely</div>
         </div>
       )}
 

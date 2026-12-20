@@ -604,7 +604,7 @@ export class FishClient extends EventEmitter<FishClientEventMap> {
 
     this.clientId = options.clientId ?? `fishtank-${crypto.randomBytes(6).toString('hex')}`;
     this.clientName = options.clientName ?? 'Fishtank Global View';
-    this.clientVersion = options.clientVersion ?? '0.3.2';
+    this.clientVersion = options.clientVersion ?? '0.4.0';
     this.httpTimeoutMs = options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     this.welcomeTimeoutMs = options.welcomeTimeoutMs ?? DEFAULT_WELCOME_TIMEOUT_MS;
     this.takeoverAcquireTimeoutMs =

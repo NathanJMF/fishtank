@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AdblockPolicyUpdate,
+  PendingTlsApproval,
   TakeoverFileChooserOpenedPayload,
   TakeoverSelectOpenedPayload,
   TlsPinDecision,
@@ -14,12 +15,11 @@ import type {
   GridDensity,
 } from '../preload/types.js';
 import { ActivityDrawer } from './components/ActivityDrawer.js';
-import { NodeBar } from './components/NodeBar.js';
+import { NodeBar, type AttentionSummaryItem } from './components/NodeBar.js';
 import { NodeManagerModal } from './components/NodeManagerModal.js';
 import { SessionGrid, type SessionStatusFilter } from './components/SessionGrid.js';
 import { TakeoverBar, type BackgroundNeedsHumanItem } from './components/TakeoverBar.js';
 import { TakeoverCanvas } from './components/TakeoverCanvas.js';
-import { TakeoverTabStrip } from './components/TakeoverTabStrip.js';
 import {
   TlsPinDialog,
   type MultiHostLanTlsPin,
@@ -34,6 +34,7 @@ import {
   type AgentPointerStateEntry,
 } from './agent-pointer-state.js';
 import { makeTileKey, sharedFrameBus, type FrameBus } from './frame-bus.js';
+import { evaluatePaneAttention, getCleanPaneTitle } from './pane-sorting.js';
 
 const EMPTY_SNAPSHOT: GlobalViewSnapshot = {
   nodes: [],
@@ -76,10 +77,12 @@ export const App: React.FC<AppProps> = ({
   const [selectedNodeId, setSelectedNodeId] = useState<string | 'all'>('all');
   const [statusFilter, setStatusFilter] = useState<SessionStatusFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
 
   const [tlsModalOpen, setTlsModalOpen] = useState(false);
   const [nodeManagerOpen, setNodeManagerOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [bgSwitcherOpen, setBgSwitcherOpen] = useState(false);
 
   const [takeoverCursor, setTakeoverCursor] = useState('default');
   const [activeSelect, setActiveSelect] = useState<TakeoverSelectOpenedPayload | null>(null);
@@ -318,7 +321,6 @@ export const App: React.FC<AppProps> = ({
 
     const delayMs = Math.max(0, earliestExpiry - Date.now());
     const timer = setTimeout(() => {
-      // Clamp to earliestExpiry so 1ms-early monotonic timer wakes always evict the due entry.
       const now = Math.max(Date.now(), earliestExpiry);
       setAgentPointers((prev) => {
         let changed = false;
@@ -360,6 +362,15 @@ export const App: React.FC<AppProps> = ({
     focusedNode?.nodeInfo?.capabilities.includes('tabs.v1') ||
       (focusedSession?.tabs && focusedSession.tabs.length > 0),
   );
+
+  // Close search popover when transitioning into Watch / Takeover focused view.
+  useEffect(() => {
+    if (isFocusedView) {
+      setSearchOpen(false);
+    } else {
+      setBgSwitcherOpen(false);
+    }
+  }, [isFocusedView]);
 
   // Clear takeover overlays when takeover ends, switches session, or switches active tab.
   useEffect(() => {
@@ -417,11 +428,71 @@ export const App: React.FC<AppProps> = ({
     return out;
   }, [snapshot.nodes]);
 
+  const attentionItems = useMemo<AttentionSummaryItem[]>(() => {
+    const out: AttentionSummaryItem[] = [];
+    const seenTlsApprovalIds = new Set<string>();
+
+    for (const node of snapshot.nodes) {
+      if (node.status === 'pending_approval') {
+        out.push({
+          key: `node-tofu:${node.nodeId}`,
+          kind: 'node_tofu',
+          title: node.name,
+          subtitle: 'Discovered node awaiting TOFU approval',
+          nodeId: node.nodeId,
+        });
+      }
+
+      for (const session of node.sessions) {
+        if (session.state === 'closed') {
+          continue;
+        }
+        const sessionTls = node.pendingTls.filter((a) => a.sessionId === session.sessionId);
+        const attention = evaluatePaneAttention(session, sessionTls);
+        if (!attention.needsInput) {
+          continue;
+        }
+        if (attention.pendingTls) {
+          seenTlsApprovalIds.add(`${node.nodeId}:${attention.pendingTls.approvalId}`);
+        }
+        out.push({
+          key: `pane:${node.nodeId}:${session.sessionId}`,
+          kind: attention.kind === 'tls' ? 'tls' : 'needs_human',
+          title: getCleanPaneTitle(session),
+          subtitle: `${node.name} · ${attention.shortReason}`,
+          nodeId: node.nodeId,
+          sessionId: session.sessionId,
+        });
+      }
+
+      for (const approval of node.pendingTls) {
+        const key = `${node.nodeId}:${approval.approvalId}`;
+        if (!seenTlsApprovalIds.has(key)) {
+          out.push({
+            key: `tls:${key}`,
+            kind: 'tls',
+            title: approval.origin,
+            subtitle: `${node.name} · LAN TLS approval`,
+            nodeId: node.nodeId,
+            sessionId: approval.sessionId,
+          });
+        }
+      }
+    }
+
+    return out;
+  }, [snapshot.nodes]);
+
   const backgroundNeedsHuman = useMemo<BackgroundNeedsHumanItem[]>(() => {
     const out: BackgroundNeedsHumanItem[] = [];
     for (const node of snapshot.nodes) {
       for (const session of node.sessions) {
-        if (session.state !== 'needs_human') {
+        if (session.state === 'closed') {
+          continue;
+        }
+        const sessionTls = node.pendingTls.filter((a) => a.sessionId === session.sessionId);
+        const attention = evaluatePaneAttention(session, sessionTls);
+        if (!attention.needsInput || attention.kind === 'tls') {
           continue;
         }
         if (
@@ -489,6 +560,18 @@ export const App: React.FC<AppProps> = ({
     }
     return null;
   }, [focusedTarget, focusedNode, focusedSession, isFocusedView, snapshot.nodes]);
+
+  const onlineNodes = useMemo(
+    () => snapshot.nodes.filter((n) => n.status === 'online'),
+    [snapshot.nodes],
+  );
+
+  const defaultTargetNodeId = useMemo(() => {
+    if (selectedNodeId !== 'all' && onlineNodes.some((n) => n.nodeId === selectedNodeId)) {
+      return selectedNodeId;
+    }
+    return onlineNodes[0]?.nodeId ?? null;
+  }, [selectedNodeId, onlineNodes]);
 
   const handleChangeDensity = useCallback(
     (nextDensity: GridDensity) => {
@@ -583,7 +666,6 @@ export const App: React.FC<AppProps> = ({
       try {
         await bridge.acquireTakeover(nodeId, sessionId);
         if (focusIntentSeqRef.current !== seq) {
-          // User navigated back to Grid or switched sessions while takeover acquisition was in flight.
           await bridge.releaseTakeover().catch(() => undefined);
           return;
         }
@@ -601,7 +683,6 @@ export const App: React.FC<AppProps> = ({
   const handleReleaseTakeover = useCallback(
     async (opts?: { humanNote?: string; pause?: boolean }) => {
       if (!bridge) return;
-      // Preserve Full-Screen Watch Mode on this session after releasing control back to the agent.
       if (activeTakeover) {
         setWatchedSession({
           nodeId: activeTakeover.nodeId,
@@ -637,7 +718,7 @@ export const App: React.FC<AppProps> = ({
             return;
           }
         } catch {
-          // Ignore DOM fullscreen rejections (e.g. headless/test environments).
+          // Ignore DOM fullscreen rejections.
         }
       }
       updateFullscreenState(nextFullscreen);
@@ -700,6 +781,56 @@ export const App: React.FC<AppProps> = ({
     activeDialogEntry !== null ||
     activeAuth401Entry !== null;
 
+  // Global View & Watch Mode keyboard shortcuts (Cmd/Ctrl+K search, 'i' Inspector toggle)
+  useEffect(() => {
+    if (hasBlockingModal) {
+      return;
+    }
+
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      const lowerKey = e.key.toLowerCase();
+      const primaryMod = e.ctrlKey || e.metaKey;
+      const targetEl = e.target as HTMLElement | null;
+      const targetTag = targetEl?.tagName?.toLowerCase();
+      const isEditable =
+        (targetTag === 'input' && !(targetEl as HTMLInputElement).readOnly) ||
+        targetTag === 'textarea' ||
+        targetTag === 'select';
+
+      // Cmd/Ctrl + K toggles search popover in Global View
+      if (!isFocusedView && primaryMod && !e.altKey && !e.shiftKey && lowerKey === 'k') {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+        return;
+      }
+
+      // Escape closes Inspector in Global View when search popover is not open
+      if (!isFocusedView && !searchOpen && drawerOpen && e.key === 'Escape') {
+        e.preventDefault();
+        setDrawerOpen(false);
+        return;
+      }
+
+      // 'i' toggles collapsible Inspector Drawer in Global View & Watch Mode (never in Takeover mode!)
+      if (
+        !isEditable &&
+        (!isFocusedView || focusedMode === 'watch') &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        lowerKey === 'i'
+      ) {
+        e.preventDefault();
+        setDrawerOpen((prev) => !prev);
+      }
+    };
+
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onGlobalKeyDown);
+    };
+  }, [hasBlockingModal, isFocusedView, focusedMode, searchOpen, drawerOpen]);
+
   // Window-level capture keyboard shortcuts for focused Watch & Takeover views.
   useEffect(() => {
     if (!isFocusedView || !focusedSession || hasBlockingModal) {
@@ -709,6 +840,14 @@ export const App: React.FC<AppProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       const lowerKey = e.key.toLowerCase();
       const primaryMod = e.ctrlKey || e.metaKey;
+
+      // Dismiss open background Needs-Input menu on Escape first in BOTH Watch & Takeover modes.
+      if (e.key === 'Escape' && bgSwitcherOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        setBgSwitcherOpen(false);
+        return;
+      }
 
       // F11 toggles Full Screen cleanly in BOTH Watch Mode and Take Over Mode.
       if (e.key === 'F11') {
@@ -756,7 +895,6 @@ export const App: React.FC<AppProps> = ({
         return;
       }
 
-      // Ctrl/Cmd + T -> New Tab + focus URL bar
       if (primaryMod && !e.altKey && !e.shiftKey && lowerKey === 't') {
         e.preventDefault();
         e.stopPropagation();
@@ -764,7 +902,6 @@ export const App: React.FC<AppProps> = ({
         return;
       }
 
-      // Ctrl/Cmd + W -> Close active tab
       if (primaryMod && !e.altKey && !e.shiftKey && lowerKey === 'w') {
         e.preventDefault();
         e.stopPropagation();
@@ -776,7 +913,6 @@ export const App: React.FC<AppProps> = ({
         return;
       }
 
-      // Ctrl + Tab / Ctrl + Shift + Tab -> Cycle next / previous tab
       if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
         const tabs = focusedSession.tabs ?? [];
         if (tabs.length > 0) {
@@ -813,6 +949,7 @@ export const App: React.FC<AppProps> = ({
     focusedSession,
     supportsTabs,
     hasBlockingModal,
+    bgSwitcherOpen,
     handleToggleFullscreen,
     handleSetFullscreen,
     handleBackToGrid,
@@ -827,6 +964,17 @@ export const App: React.FC<AppProps> = ({
       await bridge.decideTls(nodeId, decision);
     },
     [bridge],
+  );
+
+  const handleQuickApproveTls = useCallback(
+    (nodeId: string, approval: PendingTlsApproval) => {
+      void handleDecideTls(nodeId, {
+        approvalId: approval.approvalId,
+        approved: true,
+        scope: 'session',
+      }).catch(() => undefined);
+    },
+    [handleDecideTls],
   );
 
   const handleRevokeTls = useCallback(
@@ -913,6 +1061,35 @@ export const App: React.FC<AppProps> = ({
     [bridge],
   );
 
+  const handleJumpToAttention = useCallback(
+    (item: AttentionSummaryItem) => {
+      if (item.kind === 'node_tofu') {
+        setNodeManagerOpen(true);
+        return;
+      }
+      if (item.kind === 'tls') {
+        setTlsModalOpen(true);
+        return;
+      }
+      if (item.sessionId) {
+        const node = snapshot.nodes.find((n) => n.nodeId === item.nodeId);
+        const targetSession = node?.sessions.find((s) => s.sessionId === item.sessionId);
+        const isPrivacyMasked = Boolean(
+          targetSession &&
+            node &&
+            (targetSession.state === 'keeper_fill' ||
+              node.privacyMaskedSessions[item.sessionId]?.active === true),
+        );
+        if (isPrivacyMasked) {
+          handleWatchSession(item.nodeId, item.sessionId);
+          return;
+        }
+        void handleAcquireTakeover(item.nodeId, item.sessionId).catch(() => undefined);
+      }
+    },
+    [snapshot.nodes, handleWatchSession, handleAcquireTakeover],
+  );
+
   const totalSessions = snapshot.nodes.reduce(
     (sum, node) => sum + node.sessions.filter((s) => s.state !== 'closed').length,
     0,
@@ -926,12 +1103,15 @@ export const App: React.FC<AppProps> = ({
           nodeId={focusedTarget.nodeId}
           nodeName={focusedNode?.name ?? focusedTarget.nodeId}
           session={focusedSession}
+          supportsTabs={supportsTabs}
           privacyMasked={focusedPrivacyMasked}
           pendingTlsCount={allPendingTls.length}
           activityOpen={drawerOpen}
           isFullscreen={isFullscreen}
           showAgentCursor={showAgentCursor}
           backgroundNeedsHuman={backgroundNeedsHuman}
+          switcherOpen={bgSwitcherOpen}
+          onSwitcherOpenChange={setBgSwitcherOpen}
           urlInputRef={urlInputRef}
           pendingNewTabFocusRef={pendingNewTabFocusRef}
           prepareNewTabFocusRef={prepareNewTabFocusRef}
@@ -968,6 +1148,9 @@ export const App: React.FC<AppProps> = ({
               url,
             });
           }}
+          onSelectTab={handleTabSwitch}
+          onCloseTab={handleTabClose}
+          onNewTab={handleTabNew}
           onSwitchToNeedsHuman={(nodeId, sessionId) => {
             if (focusedMode === 'watch') {
               handleWatchSession(nodeId, sessionId);
@@ -986,65 +1169,40 @@ export const App: React.FC<AppProps> = ({
           }
         />
       ) : (
-        <>
-          <header className="ft-header">
-            <div className="ft-brand">
-              <div className="ft-brand-mark" aria-hidden="true">
-                FT
-              </div>
-              <h1 className="ft-brand-title">Fishtank Global View</h1>
-              <span className="ft-session-count" data-testid="active-session-count">
-                {totalSessions} {totalSessions === 1 ? 'Session' : 'Sessions'}
-              </span>
-            </div>
-
-            <div className="ft-header-controls">
-              <button
-                type="button"
-                className={`ft-btn ${allPendingTls.length > 0 ? 'ft-btn-alert' : ''}`}
-                data-testid="open-tls-btn"
-                onClick={() => setTlsModalOpen(true)}
-              >
-                TLS Pins{allPendingTls.length > 0 ? ` (${allPendingTls.length})` : ''}
-              </button>
-
-              <button
-                type="button"
-                className={`ft-btn ${drawerOpen ? 'ft-btn-active' : ''}`}
-                aria-pressed={drawerOpen}
-                data-testid="toggle-activity-btn"
-                onClick={() => setDrawerOpen((prev) => !prev)}
-              >
-                Activity
-              </button>
-            </div>
-          </header>
-
-          <NodeBar
-            nodes={snapshot.nodes}
-            selectedNodeId={selectedNodeId}
-            onSelectNode={setSelectedNodeId}
-            onAutoPairKeeper={handleKeeperAutoPair}
-            onOpenNodeManager={() => setNodeManagerOpen(true)}
-          />
-        </>
+        <NodeBar
+          nodes={snapshot.nodes}
+          totalSessions={totalSessions}
+          selectedNodeId={selectedNodeId}
+          density={density}
+          statusFilter={statusFilter}
+          searchQuery={searchQuery}
+          searchOpen={searchOpen}
+          inspectorOpen={drawerOpen}
+          attentionItems={attentionItems}
+          pendingTls={allPendingTls}
+          canCreateSession={Boolean(defaultTargetNodeId)}
+          onSelectNode={setSelectedNodeId}
+          onChangeDensity={handleChangeDensity}
+          onChangeStatusFilter={setStatusFilter}
+          onChangeSearchQuery={setSearchQuery}
+          onSetSearchOpen={setSearchOpen}
+          onNewPane={() => {
+            if (defaultTargetNodeId) {
+              void handleOpenSession(defaultTargetNodeId);
+            }
+          }}
+          onToggleInspector={() => setDrawerOpen((prev) => !prev)}
+          onAutoPairKeeper={handleKeeperAutoPair}
+          onOpenNodeManager={() => setNodeManagerOpen(true)}
+          onOpenTlsPins={() => setTlsModalOpen(true)}
+          onJumpToAttention={handleJumpToAttention}
+        />
       )}
 
       <div className="ft-body">
         <main className="ft-main">
           {isFocusedView && focusedTarget && focusedSession ? (
             <>
-              {supportsTabs && (
-                <TakeoverTabStrip
-                  tabs={focusedSession.tabs ?? []}
-                  activeTabId={focusedSession.activeTabId}
-                  readOnly={focusedMode === 'watch'}
-                  onSelectTab={handleTabSwitch}
-                  onCloseTab={handleTabClose}
-                  onNewTab={handleTabNew}
-                />
-              )}
-
               {focusedPendingTls.length > 0 && focusedPendingTls[0] && (
                 <div
                   className="ft-focused-banner ft-focused-banner-tls"
@@ -1066,7 +1224,7 @@ export const App: React.FC<AppProps> = ({
                   <div className="ft-focused-banner-actions">
                     <button
                       type="button"
-                      className="ft-btn ft-btn-sm ft-btn-emerald"
+                      className="ft-btn ft-btn-sm ft-btn-amber"
                       data-testid="watch-tls-approve-btn"
                       onClick={() => {
                         const first = focusedPendingTls[0];
@@ -1079,7 +1237,7 @@ export const App: React.FC<AppProps> = ({
                         }
                       }}
                     >
-                      Approve (Session)
+                      Approve TLS
                     </button>
                     <button
                       type="button"
@@ -1110,24 +1268,22 @@ export const App: React.FC<AppProps> = ({
                 </div>
               )}
 
-              {focusedMode === 'watch' && focusedSession.state === 'needs_human' && (
+              {focusedMode === 'watch' &&
+                evaluatePaneAttention(focusedSession, []).needsInput && (
                 <div
                   className="ft-focused-banner ft-focused-banner-needs-human"
                   role="status"
                   data-testid="watch-needs-human-banner"
                 >
                   <div className="ft-focused-banner-text">
-                    <strong>Human Attention Requested</strong>
-                    {focusedSession.needsHumanReason
-                      ? ` [${focusedSession.needsHumanReason}]`
-                      : ''}
-                    :{' '}
-                    {focusedSession.needsHumanMessage ||
-                      'Click Take Over to interact with this session.'}
+                    <strong>Needs Input</strong>
+                    {focusedSession.needsHumanMessage
+                      ? `: ${focusedSession.needsHumanMessage}`
+                      : ': Click Take Over to interact with this pane.'}
                   </div>
                   <button
                     type="button"
-                    className="ft-btn ft-btn-sm ft-btn-primary"
+                    className="ft-btn ft-btn-sm ft-btn-amber"
                     disabled={focusedPrivacyMasked}
                     data-testid="watch-banner-takeover-btn"
                     onClick={() =>
@@ -1137,58 +1293,79 @@ export const App: React.FC<AppProps> = ({
                       ).catch(() => undefined)
                     }
                   >
-                    Take Over Now
+                    Take Over
                   </button>
                 </div>
               )}
 
-              <TakeoverCanvas
-                nodeId={focusedTarget.nodeId}
-                sessionId={focusedTarget.sessionId}
-                mode={focusedMode}
-                privacyMasked={focusedPrivacyMasked}
-                viewport={activeTakeover?.viewport ?? DEFAULT_WATCH_VIEWPORT}
-                cursor={focusedMode === 'takeover' ? takeoverCursor : 'default'}
-                supportsTabs={supportsTabs}
-                selectOpened={focusedMode === 'takeover' ? activeSelect : null}
-                fileChooserOpened={focusedMode === 'takeover' ? activeFileChooser : null}
-                agentPointer={focusedKey ? (agentPointers[focusedKey] ?? null) : null}
-                activeTabId={focusedSession.activeTabId}
-                sessionState={focusedSession.state}
-                showAgentCursor={showAgentCursor}
-                frameBus={frameBus}
-                onMouseInput={(event) => {
-                  if (!activeTakeover) return;
-                  void bridge?.sendInputMouse(
-                    activeTakeover.nodeId,
-                    activeTakeover.sessionId,
-                    event,
-                  );
-                }}
-                onKeyInput={(event) => {
-                  if (!activeTakeover) return;
-                  void bridge?.sendInputKey(activeTakeover.nodeId, activeTakeover.sessionId, event);
-                }}
-                onInsertText={(text) => {
-                  if (!activeTakeover) return;
-                  void bridge?.sendInputInsertText(
-                    activeTakeover.nodeId,
-                    activeTakeover.sessionId,
-                    text,
-                  );
-                }}
-                onSelectChoose={(values) => {
-                  if (!activeTakeover) return;
-                  setActiveSelect(null);
-                  void bridge?.selectChoose(
-                    activeTakeover.nodeId,
-                    activeTakeover.sessionId,
-                    values,
-                  );
-                }}
-                onDismissSelect={() => setActiveSelect(null)}
-                onDismissFileChooser={() => setActiveFileChooser(null)}
-              />
+              <div className="ft-crystal-stage">
+                <TakeoverCanvas
+                  nodeId={focusedTarget.nodeId}
+                  sessionId={focusedTarget.sessionId}
+                  mode={focusedMode}
+                  privacyMasked={focusedPrivacyMasked}
+                  viewport={activeTakeover?.viewport ?? DEFAULT_WATCH_VIEWPORT}
+                  cursor={focusedMode === 'takeover' ? takeoverCursor : 'default'}
+                  supportsTabs={supportsTabs}
+                  selectOpened={focusedMode === 'takeover' ? activeSelect : null}
+                  fileChooserOpened={focusedMode === 'takeover' ? activeFileChooser : null}
+                  agentPointer={focusedKey ? (agentPointers[focusedKey] ?? null) : null}
+                  activeTabId={focusedSession.activeTabId}
+                  sessionState={focusedSession.state}
+                  showAgentCursor={showAgentCursor}
+                  frameBus={frameBus}
+                  onMouseInput={(event) => {
+                    if (!activeTakeover) return;
+                    void bridge?.sendInputMouse(
+                      activeTakeover.nodeId,
+                      activeTakeover.sessionId,
+                      event,
+                    );
+                  }}
+                  onKeyInput={(event) => {
+                    if (!activeTakeover) return;
+                    void bridge?.sendInputKey(
+                      activeTakeover.nodeId,
+                      activeTakeover.sessionId,
+                      event,
+                    );
+                  }}
+                  onInsertText={(text) => {
+                    if (!activeTakeover) return;
+                    void bridge?.sendInputInsertText(
+                      activeTakeover.nodeId,
+                      activeTakeover.sessionId,
+                      text,
+                    );
+                  }}
+                  onSelectChoose={(values) => {
+                    if (!activeTakeover) return;
+                    setActiveSelect(null);
+                    void bridge?.selectChoose(
+                      activeTakeover.nodeId,
+                      activeTakeover.sessionId,
+                      values,
+                    );
+                  }}
+                  onDismissSelect={() => setActiveSelect(null)}
+                  onDismissFileChooser={() => setActiveFileChooser(null)}
+                />
+
+                <ActivityDrawer
+                  open={drawerOpen}
+                  events={snapshot.activity}
+                  nodes={snapshot.nodes}
+                  focusedNode={focusedNode}
+                  focusedSession={focusedSession}
+                  focusedMode={focusedMode}
+                  pendingTls={orderedPendingTls}
+                  onClose={() => setDrawerOpen(false)}
+                  onOpenTlsPins={() => setTlsModalOpen(true)}
+                  onOpenNodeManager={() => setNodeManagerOpen(true)}
+                  onDecideTls={handleDecideTls}
+                  onAutoPairKeeper={handleKeeperAutoPair}
+                />
+              </div>
             </>
           ) : (
             <SessionGrid
@@ -1200,15 +1377,19 @@ export const App: React.FC<AppProps> = ({
               pinnedKeys={pinnedKeys}
               agentPointers={agentPointers}
               frameBus={frameBus}
-              onChangeDensity={handleChangeDensity}
-              onChangeStatusFilter={setStatusFilter}
-              onChangeSearchQuery={setSearchQuery}
               onTogglePin={handleTogglePin}
               onOpenSession={(nodeId) => void handleOpenSession(nodeId)}
+              onOpenNodeManager={() => setNodeManagerOpen(true)}
+              onClearFilters={() => {
+                setSelectedNodeId('all');
+                setStatusFilter('all');
+                setSearchQuery('');
+              }}
               onWatch={handleWatchSession}
               onTakeover={(nodeId, sessionId) =>
                 void handleAcquireTakeover(nodeId, sessionId).catch(() => undefined)
               }
+              onApproveTls={handleQuickApproveTls}
               onPause={(nodeId, sessionId) => void handlePauseSession(nodeId, sessionId)}
               onResume={(nodeId, sessionId) => void handleResumeSession(nodeId, sessionId)}
               onClose={(nodeId, sessionId) => void handleCloseSession(nodeId, sessionId)}
@@ -1217,12 +1398,22 @@ export const App: React.FC<AppProps> = ({
           )}
         </main>
 
-        <ActivityDrawer
-          open={drawerOpen}
-          events={snapshot.activity}
-          nodes={snapshot.nodes}
-          onClose={() => setDrawerOpen(false)}
-        />
+        {!isFocusedView && (
+          <ActivityDrawer
+            open={drawerOpen}
+            events={snapshot.activity}
+            nodes={snapshot.nodes}
+            focusedNode={null}
+            focusedSession={null}
+            focusedMode={null}
+            pendingTls={orderedPendingTls}
+            onClose={() => setDrawerOpen(false)}
+            onOpenTlsPins={() => setTlsModalOpen(true)}
+            onOpenNodeManager={() => setNodeManagerOpen(true)}
+            onDecideTls={handleDecideTls}
+            onAutoPairKeeper={handleKeeperAutoPair}
+          />
+        )}
       </div>
 
       <TlsPinDialog
