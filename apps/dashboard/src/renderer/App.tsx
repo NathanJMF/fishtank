@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AdblockPolicyUpdate,
   PendingTlsApproval,
+  RemoteKeyEvent,
+  RemoteMouseEvent,
   TakeoverFileChooserOpenedPayload,
   TakeoverSelectOpenedPayload,
   TlsPinDecision,
@@ -43,7 +45,7 @@ const EMPTY_SNAPSHOT: GlobalViewSnapshot = {
   updatedAt: new Date(0).toISOString(),
 };
 
-const DEFAULT_WATCH_VIEWPORT = { width: 1280, height: 720 } as const;
+const DEFAULT_WATCH_VIEWPORT = { width: 1280, height: 800 } as const;
 
 export interface AppProps {
   bridge?: FishtankDashboardBridgeApi;
@@ -258,6 +260,8 @@ export const App: React.FC<AppProps> = ({
   }, [watchedSession, activeTakeover, snapshot, focusedSession]);
 
   const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const canvasShellRef = useRef<HTMLDivElement | null>(null);
+  const releaseTakeoverInputsRef = useRef<(() => void) | null>(null);
   const pendingNewTabFocusRef = useRef<boolean>(false);
   const prepareNewTabFocusRef = useRef<(() => void) | null>(null);
 
@@ -658,6 +662,13 @@ export const App: React.FC<AppProps> = ({
   const handleAcquireTakeover = useCallback(
     async (nodeId: string, sessionId: string) => {
       if (!bridge) return;
+      const currentTakeover = snapshotRef.current.activeTakeover;
+      if (
+        currentTakeover &&
+        (currentTakeover.nodeId !== nodeId || currentTakeover.sessionId !== sessionId)
+      ) {
+        releaseTakeoverInputsRef.current?.();
+      }
       const seq = ++focusIntentSeqRef.current;
       const acquiringKey = makeTileKey(nodeId, sessionId);
       acquiringTakeoverKeyRef.current = acquiringKey;
@@ -683,6 +694,7 @@ export const App: React.FC<AppProps> = ({
   const handleReleaseTakeover = useCallback(
     async (opts?: { humanNote?: string; pause?: boolean }) => {
       if (!bridge) return;
+      releaseTakeoverInputsRef.current?.();
       if (activeTakeover) {
         setWatchedSession({
           nodeId: activeTakeover.nodeId,
@@ -731,6 +743,7 @@ export const App: React.FC<AppProps> = ({
   }, [handleSetFullscreen]);
 
   const handleBackToGrid = useCallback(async () => {
+    releaseTakeoverInputsRef.current?.();
     focusIntentSeqRef.current += 1;
     setWatchedSession(null);
     if (isFullscreenRef.current) {
@@ -740,6 +753,62 @@ export const App: React.FC<AppProps> = ({
       await bridge.releaseTakeover().catch(() => undefined);
     }
   }, [bridge, activeTakeover, handleSetFullscreen]);
+
+  const activeTakeoverNodeId = activeTakeover?.nodeId ?? null;
+  const activeTakeoverSessionId = activeTakeover?.sessionId ?? null;
+
+  const handleFocusTakeoverCanvas = useCallback(() => {
+    canvasShellRef.current?.focus();
+  }, []);
+
+  const handleTakeoverMouseInput = useCallback(
+    (event: Omit<RemoteMouseEvent, 'kind'>) => {
+      if (!activeTakeoverNodeId || !activeTakeoverSessionId) return;
+      void bridge
+        ?.sendInputMouse(activeTakeoverNodeId, activeTakeoverSessionId, event)
+        .catch(() => undefined);
+    },
+    [bridge, activeTakeoverNodeId, activeTakeoverSessionId],
+  );
+
+  const handleTakeoverKeyInput = useCallback(
+    (event: Omit<RemoteKeyEvent, 'kind'>) => {
+      if (!activeTakeoverNodeId || !activeTakeoverSessionId) return;
+      void bridge
+        ?.sendInputKey(activeTakeoverNodeId, activeTakeoverSessionId, event)
+        .catch(() => undefined);
+    },
+    [bridge, activeTakeoverNodeId, activeTakeoverSessionId],
+  );
+
+  const handleTakeoverInsertText = useCallback(
+    (text: string) => {
+      if (!activeTakeoverNodeId || !activeTakeoverSessionId) return;
+      void bridge
+        ?.sendInputInsertText(activeTakeoverNodeId, activeTakeoverSessionId, text)
+        .catch(() => undefined);
+    },
+    [bridge, activeTakeoverNodeId, activeTakeoverSessionId],
+  );
+
+  const handleTakeoverSelectChoose = useCallback(
+    (values: string[]) => {
+      if (!activeTakeoverNodeId || !activeTakeoverSessionId) return;
+      setActiveSelect(null);
+      void bridge
+        ?.selectChoose(activeTakeoverNodeId, activeTakeoverSessionId, values)
+        .catch(() => undefined);
+    },
+    [bridge, activeTakeoverNodeId, activeTakeoverSessionId],
+  );
+
+  const handleDismissSelect = useCallback(() => {
+    setActiveSelect(null);
+  }, []);
+
+  const handleDismissFileChooser = useCallback(() => {
+    setActiveFileChooser(null);
+  }, []);
 
   const handleTabNew = useCallback(() => {
     if (!bridge || !activeTakeover) return;
@@ -1148,6 +1217,7 @@ export const App: React.FC<AppProps> = ({
               url,
             });
           }}
+          onFocusCanvas={handleFocusTakeoverCanvas}
           onSelectTab={handleTabSwitch}
           onCloseTab={handleTabClose}
           onNewTab={handleTabNew}
@@ -1313,42 +1383,15 @@ export const App: React.FC<AppProps> = ({
                   activeTabId={focusedSession.activeTabId}
                   sessionState={focusedSession.state}
                   showAgentCursor={showAgentCursor}
+                  shellRef={canvasShellRef}
+                  releaseInputsRef={releaseTakeoverInputsRef}
                   frameBus={frameBus}
-                  onMouseInput={(event) => {
-                    if (!activeTakeover) return;
-                    void bridge?.sendInputMouse(
-                      activeTakeover.nodeId,
-                      activeTakeover.sessionId,
-                      event,
-                    );
-                  }}
-                  onKeyInput={(event) => {
-                    if (!activeTakeover) return;
-                    void bridge?.sendInputKey(
-                      activeTakeover.nodeId,
-                      activeTakeover.sessionId,
-                      event,
-                    );
-                  }}
-                  onInsertText={(text) => {
-                    if (!activeTakeover) return;
-                    void bridge?.sendInputInsertText(
-                      activeTakeover.nodeId,
-                      activeTakeover.sessionId,
-                      text,
-                    );
-                  }}
-                  onSelectChoose={(values) => {
-                    if (!activeTakeover) return;
-                    setActiveSelect(null);
-                    void bridge?.selectChoose(
-                      activeTakeover.nodeId,
-                      activeTakeover.sessionId,
-                      values,
-                    );
-                  }}
-                  onDismissSelect={() => setActiveSelect(null)}
-                  onDismissFileChooser={() => setActiveFileChooser(null)}
+                  onMouseInput={handleTakeoverMouseInput}
+                  onKeyInput={handleTakeoverKeyInput}
+                  onInsertText={handleTakeoverInsertText}
+                  onSelectChoose={handleTakeoverSelectChoose}
+                  onDismissSelect={handleDismissSelect}
+                  onDismissFileChooser={handleDismissFileChooser}
                 />
 
                 <ActivityDrawer

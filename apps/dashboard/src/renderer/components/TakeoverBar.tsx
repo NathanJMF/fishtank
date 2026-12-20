@@ -60,6 +60,7 @@ export interface TakeoverBarProps {
   onForward: () => void;
   onReload: () => void;
   onNavigateGoto: (url: string) => void;
+  onFocusCanvas?: () => void;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onNewTab: () => void;
@@ -95,6 +96,7 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
   onForward,
   onReload,
   onNavigateGoto,
+  onFocusCanvas,
   onSelectTab,
   onCloseTab,
   onNewTab,
@@ -243,6 +245,8 @@ export const TakeoverBar: React.FC<TakeoverBarProps> = ({
       pendingNewTabFocusRef.current = false;
     }
     setUrlFocused(false);
+    urlInputRef.current?.blur();
+    onFocusCanvas?.();
   };
 
   const activeTab =

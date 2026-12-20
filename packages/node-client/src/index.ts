@@ -1,4 +1,4 @@
-export const NODE_CLIENT_VERSION = '0.4.0';
+export const NODE_CLIENT_VERSION = '0.4.1';
 
 export * from './credential-provider.js';
 export * from './fish-client.js';

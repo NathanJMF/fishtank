@@ -31,10 +31,15 @@ export interface FrameBusOptions {
   readonly autoListenWindow?: boolean;
 }
 
+interface PendingFrameEntry {
+  readonly frame: InboundFramePacket;
+  readonly shouldAck: boolean;
+}
+
 interface ConsumerSlot {
   consumer: FrameCanvasConsumer;
   decoding: boolean;
-  pendingLatestFrame: InboundFramePacket | null;
+  pendingLatestFrame: PendingFrameEntry | null;
   disposed: boolean;
 }
 
@@ -137,6 +142,7 @@ export class FrameBus {
     const existing = this.consumers.get(key);
     if (existing) {
       existing.disposed = true;
+      this.discardPendingFrame(existing);
     }
 
     const slot: ConsumerSlot = {
@@ -155,7 +161,7 @@ export class FrameBus {
 
     return () => {
       slot.disposed = true;
-      slot.pendingLatestFrame = null;
+      this.discardPendingFrame(slot);
       if (this.consumers.get(key) === slot) {
         this.consumers.delete(key);
       }
@@ -166,7 +172,7 @@ export class FrameBus {
     this.lastFrameByKey.delete(key);
     const slot = this.consumers.get(key);
     if (slot) {
-      slot.pendingLatestFrame = null;
+      this.discardPendingFrame(slot);
     }
   }
 
@@ -175,6 +181,12 @@ export class FrameBus {
       window.removeEventListener('message', this.windowListener);
       this.windowListener = null;
     }
+    for (const slot of this.consumers.values()) {
+      slot.disposed = true;
+      this.discardPendingFrame(slot);
+    }
+    this.consumers.clear();
+    this.lastFrameByKey.clear();
     if (this.port) {
       try {
         this.port.onmessage = null;
@@ -184,12 +196,6 @@ export class FrameBus {
       }
       this.port = null;
     }
-    for (const slot of this.consumers.values()) {
-      slot.disposed = true;
-      slot.pendingLatestFrame = null;
-    }
-    this.consumers.clear();
-    this.lastFrameByKey.clear();
   }
 
   private handleInboundFrame(frame: InboundFramePacket): void {
@@ -212,13 +218,25 @@ export class FrameBus {
     shouldAck: boolean,
   ): void {
     if (slot.decoding) {
-      // Depth-1 drop-oldest slot: overwrite any stale queued frame with the newest frame.
-      slot.pendingLatestFrame = frame;
+      // Depth-1 drop-oldest slot: ACK any unacked pending frame before overwriting with the newest frame.
+      this.discardPendingFrame(slot);
+      slot.pendingLatestFrame = { frame, shouldAck };
       return;
     }
 
     slot.decoding = true;
     void this.drainSlot(key, slot, frame, shouldAck);
+  }
+
+  private discardPendingFrame(slot: ConsumerSlot): void {
+    const pending = slot.pendingLatestFrame;
+    if (!pending) {
+      return;
+    }
+    slot.pendingLatestFrame = null;
+    if (pending.shouldAck) {
+      this.postAck(pending.frame.nodeId, pending.frame.sessionId, pending.frame.seq);
+    }
   }
 
   private async drainSlot(
@@ -275,14 +293,15 @@ export class FrameBus {
       }
 
       if (slot.disposed || this.consumers.get(key) !== slot) {
-        slot.pendingLatestFrame = null;
+        this.discardPendingFrame(slot);
         break;
       }
 
       if (slot.pendingLatestFrame) {
-        currentFrame = slot.pendingLatestFrame;
+        const next = slot.pendingLatestFrame;
         slot.pendingLatestFrame = null;
-        shouldAckCurrent = true;
+        currentFrame = next.frame;
+        shouldAckCurrent = next.shouldAck;
       } else {
         currentFrame = null;
       }

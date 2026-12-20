@@ -34,6 +34,8 @@ export interface TakeoverCanvasProps {
   activeTabId?: string;
   sessionState?: SessionSummary['state'];
   showAgentCursor?: boolean;
+  shellRef?: React.RefObject<HTMLDivElement | null>;
+  releaseInputsRef?: React.MutableRefObject<(() => void) | null>;
   frameBus: FrameBus;
   onMouseInput: (event: Omit<RemoteMouseEvent, 'kind'>) => void;
   onKeyInput: (event: Omit<RemoteKeyEvent, 'kind'>) => void;
@@ -203,6 +205,8 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   activeTabId,
   sessionState,
   showAgentCursor = true,
+  shellRef: externalShellRef,
+  releaseInputsRef,
   frameBus,
   onMouseInput,
   onKeyInput,
@@ -212,16 +216,29 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   onDismissFileChooser,
 }) => {
   const isWatchMode = mode === 'watch';
-  const shellRef = useRef<HTMLDivElement | null>(null);
+  const localShellRef = useRef<HTMLDivElement | null>(null);
+  const shellRef = externalShellRef ?? localShellRef;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({
     width: viewport.width,
     height: viewport.height,
   });
-  const [frameViewport, setFrameViewport] = useState<Viewport>(viewport);
+  const [frameViewport, setFrameViewport] = useState<Viewport>(() => ({
+    width: viewport.width,
+    height: viewport.height,
+  }));
   const [hasFrame, setHasFrame] = useState(false);
   const [multiSelectedValues, setMultiSelectedValues] = useState<string[]>([]);
+
+  const hasLiveFrameViewportRef = useRef<boolean>(false);
+  const hasPaintedFrameRef = useRef<boolean>(false);
+  const viewportPropRef = useRef<Viewport>({ width: viewport.width, height: viewport.height });
+  viewportPropRef.current = { width: viewport.width, height: viewport.height };
+  const prevPropViewportRef = useRef<{ width: number; height: number }>({
+    width: viewport.width,
+    height: viewport.height,
+  });
 
   const heldKeysRef = useRef<Map<string, HeldKeyRecord>>(new Map());
   const suppressedKeysRef = useRef<Set<string>>(new Set());
@@ -234,11 +251,29 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   const pendingWheelRef = useRef<Omit<RemoteMouseEvent, 'kind'> | null>(null);
   const coalesceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const onMouseInputRef = useRef(onMouseInput);
+  const onKeyInputRef = useRef(onKeyInput);
+  const onInsertTextRef = useRef(onInsertText);
+  const onSelectChooseRef = useRef(onSelectChoose);
+  const isWatchModeRef = useRef(isWatchMode);
+
   const tileKey = makeTileKey(nodeId, sessionId);
 
+  // Depend strictly on primitive viewport dimensions (never cloned IPC object references) and
+  // avoid clobbering live frame dimensions on routine stateChange updates or Hand Back to Watch.
   useEffect(() => {
-    setFrameViewport(viewport);
-  }, [viewport]);
+    const prevProp = prevPropViewportRef.current;
+    const propChanged = prevProp.width !== viewport.width || prevProp.height !== viewport.height;
+    prevPropViewportRef.current = { width: viewport.width, height: viewport.height };
+
+    if (!hasLiveFrameViewportRef.current || (propChanged && !isWatchMode)) {
+      setFrameViewport((prev) =>
+        prev.width === viewport.width && prev.height === viewport.height
+          ? prev
+          : { width: viewport.width, height: viewport.height },
+      );
+    }
+  }, [viewport.width, viewport.height, isWatchMode]);
 
   useEffect(() => {
     if (selectOpened) {
@@ -246,7 +281,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     }
   }, [selectOpened]);
 
-  // Measure container size for exact letterboxing.
+  // Measure padding-box container size for exact letterboxing (excluding the 1px shell border).
   useEffect(() => {
     const el = shellRef.current;
     if (!el) {
@@ -255,8 +290,12 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
 
     const updateSize = () => {
       const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setContainerSize({ width: rect.width, height: rect.height });
+      const width = el.clientWidth > 0 ? el.clientWidth : rect.width;
+      const height = el.clientHeight > 0 ? el.clientHeight : rect.height;
+      if (width > 0 && height > 0) {
+        setContainerSize((prev) =>
+          prev.width === width && prev.height === height ? prev : { width, height },
+        );
       }
     };
 
@@ -270,21 +309,38 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
 
     window.addEventListener('resize', updateSize);
     return () => window.removeEventListener('resize', updateSize);
-  }, []);
+  }, [shellRef]);
 
-  // Bind imperative takeover/watch canvas to FrameBus.
+  // Bind imperative takeover/watch canvas to FrameBus (FrameBus exclusively owns canvas.width/height).
   useEffect(() => {
+    hasLiveFrameViewportRef.current = false;
     setHasFrame(false);
+    const seed = viewportPropRef.current;
+    setFrameViewport((prev) =>
+      prev.width === seed.width && prev.height === seed.height
+        ? prev
+        : { width: seed.width, height: seed.height },
+    );
+
     const canvas = canvasRef.current;
     if (!canvas) {
       return;
     }
 
+    // Clear previous session's pixels on session switch without mutating canvas backing dimensions.
+    if (hasPaintedFrameRef.current && canvas.width > 0 && canvas.height > 0) {
+      const ctx = canvas.getContext('2d');
+      ctx?.clearRect?.(0, 0, canvas.width, canvas.height);
+    }
+    hasPaintedFrameRef.current = false;
+
     return frameBus.subscribe(tileKey, {
       canvas,
       onFrameRendered: (frame) => {
+        hasPaintedFrameRef.current = true;
         setHasFrame(true);
         if (frame.width > 0 && frame.height > 0) {
+          hasLiveFrameViewportRef.current = true;
           setFrameViewport((prev) =>
             prev.width === frame.width && prev.height === frame.height
               ? prev
@@ -298,6 +354,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
   // Clear cached frame immediately when entering privacy shield.
   useEffect(() => {
     if (privacyMasked) {
+      hasLiveFrameViewportRef.current = false;
       setHasFrame(false);
       frameBus.clearSession(tileKey);
     }
@@ -308,31 +365,14 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     if (!isWatchMode) {
       shellRef.current?.focus();
     }
-  }, [tileKey, isWatchMode]);
-
-  // Drop any queued coalesced input or held state immediately upon switching to read-only Watch mode.
-  useEffect(() => {
-    if (!isWatchMode) {
-      return;
-    }
-    if (coalesceTimerRef.current !== null) {
-      clearTimeout(coalesceTimerRef.current);
-      coalesceTimerRef.current = null;
-    }
-    pendingMoveRef.current = null;
-    pendingWheelRef.current = null;
-    heldButtonsRef.current.clear();
-    heldKeysRef.current.clear();
-    suppressedKeysRef.current.clear();
-    isComposingRef.current = false;
-  }, [isWatchMode]);
+  }, [tileKey, isWatchMode, shellRef]);
 
   const flushContinuousEvents = useCallback(() => {
     if (coalesceTimerRef.current !== null) {
       clearTimeout(coalesceTimerRef.current);
       coalesceTimerRef.current = null;
     }
-    if (isWatchMode) {
+    if (isWatchModeRef.current) {
       pendingMoveRef.current = null;
       pendingWheelRef.current = null;
       return;
@@ -340,38 +380,39 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     const move = pendingMoveRef.current;
     if (move) {
       pendingMoveRef.current = null;
-      onMouseInput(move);
+      onMouseInputRef.current(move);
     }
     const wheel = pendingWheelRef.current;
     if (wheel) {
       pendingWheelRef.current = null;
-      onMouseInput(wheel);
+      onMouseInputRef.current(wheel);
     }
-  }, [isWatchMode, onMouseInput]);
+  }, []);
 
   const scheduleContinuousFlush = useCallback(() => {
-    if (isWatchMode || coalesceTimerRef.current !== null) {
+    if (isWatchModeRef.current || coalesceTimerRef.current !== null) {
       return;
     }
     coalesceTimerRef.current = setTimeout(() => {
       coalesceTimerRef.current = null;
       flushContinuousEvents();
     }, MOUSE_COALESCE_INTERVAL_MS);
-  }, [isWatchMode, flushContinuousEvents]);
+  }, [flushContinuousEvents]);
 
   const releaseAllHeldInputs = useCallback(() => {
     flushContinuousEvents();
 
-    if (isWatchMode) {
+    if (isWatchModeRef.current) {
       heldButtonsRef.current.clear();
       heldKeysRef.current.clear();
       suppressedKeysRef.current.clear();
+      isComposingRef.current = false;
       return;
     }
 
     const pt = lastRemotePointRef.current;
     for (const button of heldButtonsRef.current) {
-      onMouseInput({
+      onMouseInputRef.current({
         action: 'mouseReleased',
         x: pt.x,
         y: pt.y,
@@ -384,7 +425,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     heldButtonsRef.current.clear();
 
     for (const rec of heldKeysRef.current.values()) {
-      onKeyInput({
+      onKeyInputRef.current({
         action: 'keyUp',
         key: rec.key,
         code: rec.code,
@@ -396,17 +437,60 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     }
     heldKeysRef.current.clear();
     suppressedKeysRef.current.clear();
-  }, [flushContinuousEvents, isWatchMode, onKeyInput, onMouseInput]);
+    isComposingRef.current = false;
+  }, [flushContinuousEvents]);
 
+  const releaseAllHeldInputsRef = useRef(releaseAllHeldInputs);
+  releaseAllHeldInputsRef.current = releaseAllHeldInputs;
+
+  // Expose synchronous held-input release so App can flush mouseReleased/keyUp while
+  // the takeover lease is still active (before bridge.releaseTakeover / session switch).
   useEffect(() => {
+    if (!releaseInputsRef) {
+      return;
+    }
+    releaseInputsRef.current = () => {
+      releaseAllHeldInputsRef.current();
+    };
+    return () => {
+      releaseInputsRef.current = null;
+    };
+  }, [releaseInputsRef]);
+
+  // Release held buttons/keys ONLY on real unmount, session switch (tileKey), or mode switch
+  // (e.g. In Control -> Watch) — never on routine App re-renders. Because React runs all
+  // previous-render effect cleanups before any next-render effect setups, the ref-sync effect
+  // below preserves the prior session's callbacks & mode for this cleanup.
+  useEffect(() => {
+    if (isWatchMode) {
+      if (coalesceTimerRef.current !== null) {
+        clearTimeout(coalesceTimerRef.current);
+        coalesceTimerRef.current = null;
+      }
+      pendingMoveRef.current = null;
+      pendingWheelRef.current = null;
+      heldButtonsRef.current.clear();
+      heldKeysRef.current.clear();
+      suppressedKeysRef.current.clear();
+      isComposingRef.current = false;
+    }
     return () => {
       if (coalesceTimerRef.current !== null) {
         clearTimeout(coalesceTimerRef.current);
         coalesceTimerRef.current = null;
       }
-      releaseAllHeldInputs();
+      releaseAllHeldInputsRef.current();
     };
-  }, [releaseAllHeldInputs]);
+  }, [tileKey, isWatchMode]);
+
+  // Sync callback and mode refs after commit cleanups so cleanup targets the prior session.
+  useEffect(() => {
+    onMouseInputRef.current = onMouseInput;
+    onKeyInputRef.current = onKeyInput;
+    onInsertTextRef.current = onInsertText;
+    onSelectChooseRef.current = onSelectChoose;
+    isWatchModeRef.current = isWatchMode;
+  });
 
   const letterbox = useMemo(
     () =>
@@ -421,16 +505,74 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
 
   const mapPointer = useCallback(
     (clientX: number, clientY: number) => {
+      const canvas = canvasRef.current;
+      const canvasRect = canvas?.getBoundingClientRect();
+      if (canvasRect && canvasRect.width > 0 && canvasRect.height > 0) {
+        const pt = mapClientPointToRemoteViewport(clientX, clientY, canvasRect, frameViewport);
+        lastRemotePointRef.current = pt;
+        return pt;
+      }
+
       const el = shellRef.current;
-      const rect = el
-        ? el.getBoundingClientRect()
-        : { left: 0, top: 0, width: containerSize.width, height: containerSize.height };
+      const shellRect = el?.getBoundingClientRect();
+      const rect =
+        shellRect && shellRect.width > 0 && shellRect.height > 0
+          ? {
+              left: shellRect.left + (el?.clientLeft ?? 0),
+              top: shellRect.top + (el?.clientTop ?? 0),
+              width: el && el.clientWidth > 0 ? el.clientWidth : shellRect.width,
+              height: el && el.clientHeight > 0 ? el.clientHeight : shellRect.height,
+            }
+          : { left: 0, top: 0, width: containerSize.width, height: containerSize.height };
       const pt = mapClientPointToRemoteViewport(clientX, clientY, rect, frameViewport);
       lastRemotePointRef.current = pt;
       return pt;
     },
-    [containerSize.width, containerSize.height, frameViewport],
+    [containerSize.width, containerSize.height, frameViewport, shellRef],
   );
+
+  const mapPointerRef = useRef(mapPointer);
+  mapPointerRef.current = mapPointer;
+  const frameViewportRef = useRef(frameViewport);
+  frameViewportRef.current = frameViewport;
+
+  // Attach a non-passive wheel listener so e.preventDefault() works without Chromium warnings.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) {
+      return;
+    }
+
+    const onNativeWheel = (e: WheelEvent) => {
+      if (isWatchModeRef.current) {
+        return;
+      }
+      e.preventDefault();
+      const pt = mapPointerRef.current(e.clientX, e.clientY);
+      const norm = normalizeWheelDelta(
+        e.deltaX,
+        e.deltaY,
+        e.deltaMode,
+        frameViewportRef.current.height,
+      );
+      const existing = pendingWheelRef.current;
+
+      pendingWheelRef.current = {
+        action: 'mouseWheel',
+        x: pt.x,
+        y: pt.y,
+        deltaX: (existing?.deltaX ?? 0) + norm.deltaX,
+        deltaY: (existing?.deltaY ?? 0) + norm.deltaY,
+        modifiers: getModifiersBitmask(e),
+      };
+      scheduleContinuousFlush();
+    };
+
+    canvas.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener('wheel', onNativeWheel);
+    };
+  }, [scheduleContinuousFlush]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (isWatchMode) {
@@ -489,26 +631,6 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
       x: pt.x,
       y: pt.y,
       buttons: e.buttons,
-      modifiers: getModifiersBitmask(e),
-    };
-    scheduleContinuousFlush();
-  };
-
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (isWatchMode) {
-      return;
-    }
-    e.preventDefault();
-    const pt = mapPointer(e.clientX, e.clientY);
-    const norm = normalizeWheelDelta(e.deltaX, e.deltaY, e.deltaMode, frameViewport.height);
-    const existing = pendingWheelRef.current;
-
-    pendingWheelRef.current = {
-      action: 'mouseWheel',
-      x: pt.x,
-      y: pt.y,
-      deltaX: (existing?.deltaX ?? 0) + norm.deltaX,
-      deltaY: (existing?.deltaY ?? 0) + norm.deltaY,
       modifiers: getModifiersBitmask(e),
     };
     scheduleContinuousFlush();
@@ -641,7 +763,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     }
     isComposingRef.current = false;
     if (e.data && e.data.length > 0) {
-      onInsertText(e.data);
+      onInsertTextRef.current(e.data);
     }
   };
 
@@ -652,7 +774,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
     e.preventDefault();
     const text = e.clipboardData?.getData('text/plain');
     if (text && text.length > 0) {
-      onInsertText(text);
+      onInsertTextRef.current(text);
     }
   };
 
@@ -700,8 +822,6 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
       <canvas
         ref={canvasRef}
         className="ft-takeover-canvas"
-        width={frameViewport.width}
-        height={frameViewport.height}
         data-testid="takeover-canvas"
         style={{
           left: `${letterbox.offsetX}px`,
@@ -712,7 +832,6 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
         onMouseDown={handleMouseDown}
         onMouseUp={handleMouseUp}
         onMouseMove={handleMouseMove}
-        onWheel={handleWheel}
       />
 
       <AgentCursorOverlay
@@ -798,7 +917,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
               const selected = Array.from(e.target.selectedOptions).map((opt) => opt.value);
               setMultiSelectedValues(selected);
               if (!selectOpened.multiple) {
-                onSelectChoose(selected);
+                onSelectChooseRef.current(selected);
               }
             }}
           >
@@ -818,7 +937,7 @@ export const TakeoverCanvas: React.FC<TakeoverCanvasProps> = ({
                 type="button"
                 className="ft-btn ft-btn-sm ft-btn-primary"
                 data-testid="takeover-select-apply"
-                onClick={() => onSelectChoose(multiSelectedValues)}
+                onClick={() => onSelectChooseRef.current(multiSelectedValues)}
               >
                 Apply
               </button>

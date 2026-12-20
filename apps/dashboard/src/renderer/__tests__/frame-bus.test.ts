@@ -95,8 +95,17 @@ describe('FrameBus', () => {
     deliver(makePacket(3));
 
     // Only frame 1 should be decoding right now (single-in-flight!).
+    // Frame 2 was overwritten in the depth-1 pending slot by frame 3, so frame 2 must be
+    // ACKed immediately to prevent upstream credit-window leaks!
     expect(decodeCallCount).toBe(1);
-    expect(sentAcks).toHaveLength(0);
+    expect(sentAcks).toEqual([
+      {
+        type: 'frameAck',
+        nodeId: 'node-alpha',
+        sessionId: 'sess-1',
+        seq: 2,
+      },
+    ]);
 
     // Resolve frame 1 decode.
     deferredDecodes[0]!.resolve({
@@ -106,19 +115,19 @@ describe('FrameBus', () => {
     });
 
     await vi.waitFor(() => {
-      expect(sentAcks).toHaveLength(1);
+      expect(sentAcks).toHaveLength(2);
     });
 
     expect(closedBitmaps).toEqual([1]);
     expect(renderedSeqs).toEqual([1]);
-    expect(sentAcks[0]).toEqual({
+    expect(sentAcks[1]).toEqual({
       type: 'frameAck',
       nodeId: 'node-alpha',
       sessionId: 'sess-1',
       seq: 1,
     });
 
-    // Frame 2 must have been dropped by depth-1 coalescing; decode #2 is frame 3!
+    // Frame 2 was dropped by depth-1 coalescing; decode #2 is frame 3!
     await vi.waitFor(() => {
       expect(decodeCallCount).toBe(2);
     });
@@ -130,13 +139,13 @@ describe('FrameBus', () => {
     });
 
     await vi.waitFor(() => {
-      expect(sentAcks).toHaveLength(2);
+      expect(sentAcks).toHaveLength(3);
     });
 
     expect(closedBitmaps).toEqual([1, 3]);
     expect(renderedSeqs).toEqual([1, 3]);
     expect(drawImageSpy).toHaveBeenCalledTimes(2);
-    expect(sentAcks[1]).toEqual({
+    expect(sentAcks[2]).toEqual({
       type: 'frameAck',
       nodeId: 'node-alpha',
       sessionId: 'sess-1',
@@ -196,5 +205,113 @@ describe('FrameBus', () => {
     ]);
 
     bus.dispose();
+  });
+
+  it('acks discarded unacked pendingLatestFrame on unsubscribe, consumer replacement, clearSession, and dispose without double-acking', async () => {
+    const deferredDecodes: Array<{ resolve: (bm: ImageBitmapLike) => void }> = [];
+    const bus = new FrameBus({
+      autoListenWindow: false,
+      decodeImageBitmap: () =>
+        new Promise<ImageBitmapLike>((resolve) => {
+          deferredDecodes.push({ resolve });
+        }),
+    });
+
+    const { port, sentAcks, deliver } = createFakePort();
+    bus.attachPort(port);
+
+    const key = makeTileKey('node-alpha', 'sess-credit');
+
+    // 1. Unsubscribe while seq 11 is pending behind in-flight seq 10.
+    const sub1 = bus.subscribe(key, { canvas: createCanvasWithMockContext().canvas });
+    deliver(makePacket(10, 'sess-credit'));
+    deliver(makePacket(11, 'sess-credit'));
+    expect(sentAcks).toHaveLength(0);
+
+    sub1();
+    expect(sentAcks).toEqual([
+      { type: 'frameAck', nodeId: 'node-alpha', sessionId: 'sess-credit', seq: 11 },
+    ]);
+
+    // Resolving in-flight seq 10 ACKs seq 10 once and does NOT re-ACK seq 11.
+    deferredDecodes[0]!.resolve({ width: 640, height: 400, close: vi.fn() });
+    await vi.waitFor(() => {
+      expect(sentAcks).toHaveLength(2);
+    });
+    expect(sentAcks[1]).toEqual({
+      type: 'frameAck',
+      nodeId: 'node-alpha',
+      sessionId: 'sess-credit',
+      seq: 10,
+    });
+
+    // 2. Replace consumer via subscribe() while seq 21 is pending behind in-flight seq 20.
+    bus.subscribe(key, { canvas: createCanvasWithMockContext().canvas });
+    // Cached frame 11 replay is decoding first (shouldAck = false).
+    expect(deferredDecodes).toHaveLength(2);
+    deliver(makePacket(20, 'sess-credit'));
+    // seq 20 is queued behind cached replay -> overwrite with seq 21 ACKs seq 20 immediately!
+    deliver(makePacket(21, 'sess-credit'));
+    expect(sentAcks).toHaveLength(3);
+    expect(sentAcks[2]).toEqual({
+      type: 'frameAck',
+      nodeId: 'node-alpha',
+      sessionId: 'sess-credit',
+      seq: 20,
+    });
+
+    // Replacing consumer immediately ACKs pending seq 21!
+    const sub3 = bus.subscribe(key, { canvas: createCanvasWithMockContext().canvas });
+    expect(sentAcks).toHaveLength(4);
+    expect(sentAcks[3]).toEqual({
+      type: 'frameAck',
+      nodeId: 'node-alpha',
+      sessionId: 'sess-credit',
+      seq: 21,
+    });
+
+    // Finish cached replay of old slot (shouldAck = false -> zero extra ACKs) and new slot cached replay.
+    deferredDecodes[1]!.resolve({ width: 640, height: 400, close: vi.fn() });
+    deferredDecodes[2]!.resolve({ width: 640, height: 400, close: vi.fn() });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sentAcks).toHaveLength(4);
+
+    // 3. clearSession() while seq 31 is pending behind in-flight seq 30.
+    deliver(makePacket(30, 'sess-credit'));
+    deliver(makePacket(31, 'sess-credit'));
+    bus.clearSession(key);
+    expect(sentAcks).toHaveLength(5);
+    expect(sentAcks[4]).toEqual({
+      type: 'frameAck',
+      nodeId: 'node-alpha',
+      sessionId: 'sess-credit',
+      seq: 31,
+    });
+
+    // Finish seq 30 so slot becomes idle.
+    deferredDecodes[3]!.resolve({ width: 640, height: 400, close: vi.fn() });
+    await vi.waitFor(() => {
+      expect(sentAcks).toHaveLength(6);
+    });
+    expect(sentAcks[5]).toEqual({
+      type: 'frameAck',
+      nodeId: 'node-alpha',
+      sessionId: 'sess-credit',
+      seq: 30,
+    });
+
+    // 4. dispose() while seq 41 is pending behind in-flight seq 40.
+    deliver(makePacket(40, 'sess-credit'));
+    deliver(makePacket(41, 'sess-credit'));
+    bus.dispose();
+    expect(sentAcks).toHaveLength(7);
+    expect(sentAcks[6]).toEqual({
+      type: 'frameAck',
+      nodeId: 'node-alpha',
+      sessionId: 'sess-credit',
+      seq: 41,
+    });
+    sub3();
   });
 });

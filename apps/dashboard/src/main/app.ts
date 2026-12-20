@@ -161,7 +161,7 @@ function connectDiscoveredNode(node: DiscoveredNode): void {
       tls: node.tls,
       credentials,
       clientName: 'Fishtank Global View',
-      clientVersion: '0.4.0',
+      clientVersion: '0.4.1',
     },
   });
 }
